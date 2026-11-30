@@ -1336,3 +1336,71 @@ function findNodeByHref(roots: SitemapNode[], href: string): SitemapNode | null 
   }
   return null
 }
+
+// ── Disabled pages (DNN renders them as href="javascript:void()") ───────────
+
+describe('disabled items in the site index', () => {
+  const site = () => [
+    n('s-root', '/usancoa/', 'USANCOA', [
+      cat('s-dept', 'Departments', [
+        n('s-d1', '/usancoa/departments/a/', 'Dept A', [n('s-d1a', '/usancoa/departments/a/x/', 'X')]),
+        n('s-d2', '/usancoa/departments/b/', 'Dept B'),
+      ]),
+      n('s-about', '/usancoa/about/', 'About'),
+    ]),
+  ]
+
+  it('parses a javascript:void() parent as an href-less node that keeps its children', () => {
+    const { forest } = parseSitemapHtml(
+      '<ul><li><a href="javascript:void()">Departments</a><ul><li><a href="/a/">A</a></li></ul></li></ul>',
+    )
+    expect(forest[0].href).toBe('')
+    expect(forest[0].label).toBe('Departments')
+    expect(forest[0].children.map(c => c.label)).toEqual(['A'])
+  })
+
+  it('a menu page that became disabled is one demote, not a remove plus descendant moves', () => {
+    const menu = [
+      n('m-root', '/usancoa/', 'USANCOA', [
+        n('m-dept', '/usancoa/departments/', 'Departments', [
+          n('m-d1', '/usancoa/departments/a/', 'Dept A', [n('m-d1a', '/usancoa/departments/a/x/', 'X')]),
+          n('m-d2', '/usancoa/departments/b/', 'Dept B'),
+        ]),
+        n('m-about', '/usancoa/about/', 'About'),
+      ]),
+    ]
+    const plan = buildMergePlan(menu, site(), { rootId: 'm-root' })
+    expect(kinds(plan.changes)).toEqual(['demote'])
+    const result = applyPlan(menu, plan, defaultDecisions(plan), { rootId: 'm-root' })
+    expect(result.blocked).toEqual([])
+    const dept = findNode(result.forest, 'm-dept')!
+    expect(dept.href).toBe('')
+    expect(dept.children.map(c => c.id)).toEqual(['m-d1', 'm-d2'])
+  })
+
+  it('a menu that already has the disabled item as a heading reports nothing', () => {
+    const menu = [
+      n('m-root', '/usancoa/', 'USANCOA', [
+        cat('m-dept', 'Departments', [
+          n('m-d1', '/usancoa/departments/a/', 'Dept A', [n('m-d1a', '/usancoa/departments/a/x/', 'X')]),
+          n('m-d2', '/usancoa/departments/b/', 'Dept B'),
+        ]),
+        n('m-about', '/usancoa/about/', 'About'),
+      ]),
+    ]
+    expect(buildMergePlan(menu, site(), { rootId: 'm-root' }).changes).toEqual([])
+  })
+
+  it('a missing disabled item is added as a heading with its pages, not flattened', () => {
+    const menu = [n('m-root', '/usancoa/', 'USANCOA', [n('m-about', '/usancoa/about/', 'About')])]
+    const plan = buildMergePlan(menu, site(), { rootId: 'm-root' })
+    const adds = byKind(plan.changes, 'add-subtree')
+    expect(adds).toHaveLength(1)
+    const result = applyPlan(menu, plan, defaultDecisions(plan), { rootId: 'm-root' })
+    expect(result.blocked).toEqual([])
+    const root = findNode(result.forest, 'm-root')!
+    expect(root.children.map(c => c.label)).toEqual(['Departments', 'About'])
+    expect(root.children[0].href).toBe('')
+    expect(root.children[0].children.map(c => c.label)).toEqual(['Dept A', 'Dept B'])
+  })
+})
