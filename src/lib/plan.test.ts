@@ -1403,4 +1403,68 @@ describe('disabled items in the site index', () => {
     expect(root.children[0].href).toBe('')
     expect(root.children[0].children.map(c => c.label)).toEqual(['Dept A', 'Dept B'])
   })
+
+  const acadSite = (smcHref: string, smcLabel: string) => [
+    n('s-root', '/usancoa/', 'USANCOA', [
+      cat('s-acad', 'Academics', [
+        n('s-dir', '/usancoa/academics/directory/', 'Directory'),
+        n('s-smc', smcHref, smcLabel, [n('s-rs', smcHref + 'resident-students/', 'Resident Students')]),
+      ]),
+      n('s-about', '/usancoa/about/', 'About'),
+    ]),
+  ]
+
+  it('a renamed page under a shared disabled heading stays under it', () => {
+    const menu = [
+      n('m-root', '/usancoa/', 'USANCOA', [
+        cat('m-acad', 'Academics', [
+          n('m-dir', '/usancoa/academics/directory/', 'Directory'),
+          n('m-smc', '/usancoa/academics/smc-old/', 'Sergeants Major Course (SMC)', [
+            n('m-rs', '/usancoa/academics/smc-old/resident-students/', 'Resident Students'),
+          ]),
+        ]),
+        n('m-about', '/usancoa/about/', 'About'),
+      ]),
+    ]
+    const plan = buildMergePlan(menu, acadSite('/usancoa/academics/smc/', 'Sergeants Major Course'), { rootId: 'm-root' })
+    expect(byKind(plan.changes, 'add-subtree')).toEqual([])
+    expect(byKind(plan.changes, 'remove')).toEqual([])
+    expect(byKind(plan.changes, 'move')).toEqual([])
+    const renames = byKind(plan.changes, 'url-rename') as Array<MergeChange & { kind: 'url-rename' }>
+    expect(renames.map(c => c.menuNode.id).sort()).toEqual(['m-rs', 'm-smc'])
+    // The child moved only because its parent's URL did.
+    expect(renames.find(c => c.menuNode.id === 'm-rs')!.confidence).toBe('high')
+    const result = applyPlan(menu, plan, defaultDecisions(plan), { rootId: 'm-root' })
+    expect(result.blocked).toEqual([])
+    expect(findNode(result.forest, 'm-acad')!.children.map(c => c.id)).toEqual(['m-dir', 'm-smc'])
+  })
+
+  it('a page sitting outside a disabled heading the index puts it in is moved back', () => {
+    const menu = [
+      n('m-root', '/usancoa/', 'USANCOA', [
+        cat('m-acad', 'Academics', [n('m-dir', '/usancoa/academics/directory/', 'Directory')]),
+        n('m-about', '/usancoa/about/', 'About'),
+        n('m-smc', '/usancoa/academics/smc/', 'Sergeants Major Course', [
+          n('m-rs', '/usancoa/academics/smc/resident-students/', 'Resident Students'),
+        ]),
+      ]),
+    ]
+    const plan = buildMergePlan(menu, acadSite('/usancoa/academics/smc/', 'Sergeants Major Course'), { rootId: 'm-root' })
+    expect(kinds(plan.changes)).toEqual(['move'])
+    const result = applyPlan(menu, plan, defaultDecisions(plan), { rootId: 'm-root' })
+    expect(result.blocked).toEqual([])
+    expect(findNode(result.forest, 'm-acad')!.children.map(c => c.id)).toEqual(['m-dir', 'm-smc'])
+  })
+
+  it('a missing page under a shared disabled heading is added inside it', () => {
+    const menu = [
+      n('m-root', '/usancoa/', 'USANCOA', [
+        cat('m-acad', 'Academics', [n('m-dir', '/usancoa/academics/directory/', 'Directory')]),
+        n('m-about', '/usancoa/about/', 'About'),
+      ]),
+    ]
+    const plan = buildMergePlan(menu, acadSite('/usancoa/academics/smc/', 'Sergeants Major Course'), { rootId: 'm-root' })
+    const adds = byKind(plan.changes, 'add-subtree') as Array<MergeChange & { kind: 'add-subtree' }>
+    expect(adds.map(a => a.parentMenuNodeId)).toEqual(['m-acad'])
+  })
 })
