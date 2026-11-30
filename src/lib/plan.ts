@@ -662,6 +662,71 @@ export function buildMergePlan(
     // it for no structural reason if the user skips the rename.
   }
 
+  // ── Rule A3: a real page became a disabled (href-less) item in the index ──
+  //
+  // DNN renders a disabled page as <a href="javascript:void()">, which
+  // parseSitemapHtml reduces to an href-less node — the page still exists as a
+  // heading in the hierarchy, with its children under it, it just has no link.
+  // diffForests never matches href-less nodes, so the raw diff reads this as
+  // "the page is gone" plus a move for every descendant (each lost one URL
+  // level). The truthful reading is one identity change: keep the item, drop
+  // its link. Same name, same place in the URL hierarchy is the evidence.
+  const siteCategories: SitemapNode[] = []
+  for (const { node } of siteIndex.values()) {
+    if (node.href.trim() === '') siteCategories.push(node)
+  }
+  const usedSiteCategoryIds = new Set<string>()
+  for (const rm of removeEntries) {
+    if (rm.kind !== 'removed') continue
+    if (consumedRemoveIds.has(rm.id)) continue
+    const menuNode = rm.menuNode
+    const menuLabel = menuNode.label.trim().toLowerCase()
+    const menuPath = menuPathOf(menuIndex, menuNode)
+    const siteNode = siteCategories.find(
+      s =>
+        !usedSiteCategoryIds.has(s.id) &&
+        s.label.trim().toLowerCase() === menuLabel &&
+        pathsEqual(menuPathOf(siteIndex, s), menuPath),
+    )
+    if (!siteNode) continue
+    usedSiteCategoryIds.add(siteNode.id)
+    consumedRemoveIds.add(rm.id)
+
+    // Descendant moves that only describe the vanished URL level.
+    const ownHref = normalizeHrefForMatch(menuNode.href)
+    let artifacts = 0
+    for (const mv of moveEntries) {
+      if (mv.kind !== 'moved') continue
+      if (suppressedMoveIds.has(mv.id)) continue
+      if (!hasAncestor(menuIndex, mv.menuNode, menuNode.id)) continue
+      const withoutLevel = menuPathOf(menuIndex, mv.menuNode).filter(p => p !== ownHref)
+      if (pathsEqual(mv.siteParentPath, withoutLevel)) {
+        suppressedMoveIds.add(mv.id)
+        artifacts += 1
+      }
+    }
+    suppressed.moveArtifacts += artifacts
+
+    const childCount = menuNode.children.length
+    changes.push({
+      id: `demote:${menuNode.id}`,
+      kind: 'demote',
+      phase: 'identity',
+      title: `${menuNode.label} no longer has a link`,
+      detail:
+        `The site index still lists "${siteNode.label}" in the same place, but disabled ` +
+        `(no link). Keep it in your menu as a heading without a link` +
+        (childCount > 0
+          ? ` — its ${childCount} child ${childCount === 1 ? 'item stays' : 'items stay'} under it.`
+          : '.'),
+      dependsOn: [],
+      defaultOptionId: ACCEPT.id,
+      options: [ACCEPT, SKIP],
+      absorbedCount: artifacts + 1,
+      menuNode,
+    })
+  }
+
   // ── Rule B: pair leftover removes and adds into URL renames ───────────────
   //
   // Same-parent only. A page that was renamed AND moved will surface as a
@@ -807,7 +872,78 @@ export function buildMergePlan(
     else topLevelAdds.push(t)
   }
 
+  // ── Rule C2: bring a disabled (href-less) heading along with its pages ────
+  //
+  // diffForests never reports href-less site nodes as added, so pages under a
+  // disabled item in the index would otherwise be added flat under the nearest
+  // linked ancestor and the heading itself silently dropped. When the menu has
+  // no such heading and every linked page beneath it is new, add the heading's
+  // whole subtree as one change instead.
+  const menuCategoryKeys = new Set<string>()
+  for (const { node } of menuIndex.values()) {
+    if (node.href.trim() !== '') continue
+    menuCategoryKeys.add(categoryKey(menuPathOf(menuIndex, node), node.label))
+  }
+  const groupByHeadingId = new Map<string, { heading: SitemapNode; members: AddTarget[] }>()
+  const ungroupedAdds: AddTarget[] = []
   for (const t of topLevelAdds) {
+    let heading: SitemapNode | null = null
+    let cur = siteIndex.get(t.entry.siteNode.id)?.parent ?? null
+    while (cur && cur.href.trim() === '') {
+      heading = cur
+      cur = siteIndex.get(cur.id)?.parent ?? null
+    }
+    const eligible =
+      heading !== null &&
+      !menuCategoryKeys.has(categoryKey(menuPathOf(siteIndex, heading), heading.label)) &&
+      descendants(heading)
+        .filter(d => d.href.trim() !== '')
+        .every(d => survivingAddSiteIds.has(d.id))
+    if (!heading || !eligible) {
+      ungroupedAdds.push(t)
+      continue
+    }
+    const group = groupByHeadingId.get(heading.id) ?? { heading, members: [] }
+    group.members.push(t)
+    groupByHeadingId.set(heading.id, group)
+  }
+
+  for (const { heading, members } of groupByHeadingId.values()) {
+    const first = members[0]
+    const descendantCount = descendants(heading).length
+    const parentLabel = first.parentMenuNodeId
+      ? menuIndex.get(first.parentMenuNodeId)?.node.label ?? ''
+      : ''
+    const siteParent = siteIndex.get(heading.id)?.parent ?? null
+    const siteSiblings = siteParent ? siteParent.children : siteForest
+    suppressed.absorbedAdds += members.length - 1
+    changes.push({
+      id: `add-heading:${categoryKey(menuPathOf(siteIndex, heading), heading.label)}`,
+      kind: 'add-subtree',
+      phase: 'structure',
+      title: `Add ${heading.label} (+${descendantCount})`,
+      detail:
+        `The site index has "${heading.label}" as a disabled item (no link)` +
+        (parentLabel ? ` under "${parentLabel}"` : '') +
+        ` and your menu does not. It is added as a heading without a link, ` +
+        `with its ${descendantCount} sub-pages under it.`,
+      dependsOn: first.dependsOn,
+      defaultOptionId: ACCEPT.id,
+      options: [ACCEPT, SKIP],
+      absorbedCount: 1 + descendantCount,
+      blockedReason: first.parentResolved
+        ? undefined
+        : "The page this belongs under isn't in your menu, so there is nowhere to put it.",
+      siteNode: heading,
+      parentMenuNodeId: first.parentMenuNodeId,
+      parentLabel,
+      descendantCount,
+      siteSiblingHrefs: siteSiblings.map(c => normalizeHrefForMatch(c.href)),
+      siteSiblingIndex: siteSiblings.indexOf(heading),
+    })
+  }
+
+  for (const t of ungroupedAdds) {
     const { entry, parentMenuNodeId, parentResolved, dependsOn } = t
     const descendantCount = descendants(entry.siteNode).length
     const parentLabel = parentMenuNodeId
@@ -1070,6 +1206,12 @@ function countAncestors(index: Map<string, IndexEntry>, node: SitemapNode): numb
     cur = index.get(cur.id)?.parent ?? null
   }
   return depth
+}
+
+// Identity of an href-less heading: where it sits in the URL hierarchy plus its
+// name. Href-less nodes have nothing else to be matched by.
+function categoryKey(urlPath: readonly string[], label: string): string {
+  return `${urlPath.join('>')}|${label.trim().toLowerCase()}`
 }
 
 // URL-bearing ancestor path of a menu node, matching how diff.ts builds
