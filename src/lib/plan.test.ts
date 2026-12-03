@@ -1468,3 +1468,235 @@ describe('disabled items in the site index', () => {
     expect(adds.map(a => a.parentMenuNodeId)).toEqual(['m-acad'])
   })
 })
+
+// ── Renames under menu-only and renamed headings ────────────────────────────
+
+// USANCOA, Dec 2026: the href-less "Departments" heading became "Directorates",
+// every page under it moved from /departments/ to /directorates/, and two of
+// them were renamed as well. Rule B compared a removal's LITERAL parent (the
+// menu-only heading) against an add's RESOLVED parent (the linked page above
+// it), so those two could never pair — leaving blocked moves for their
+// children, an add refused for duplicate links, and the old URLs in the menu.
+describe('buildMergePlan — renames under a heading', () => {
+  const menu = () => [
+    n('root', '/u/', 'U Home', [
+      cat('dept', 'Departments', [
+        n('dte', '/u/departments/department-of-training/', 'Department of Training', [
+          n('fac', '/u/departments/department-of-training/faculty/', 'Faculty'),
+          n('dc', '/u/departments/department-of-training/contact/', 'Contact Us'),
+        ]),
+        n('res', '/u/departments/reserve-office/', 'Reserve Office'),
+        n('imso', '/u/departments/imso/', 'IMSO'),
+        n('qa', '/u/departments/the-u-quality-office/', 'The U Quality Office'),
+      ]),
+    ]),
+  ]
+  const site = (heading = 'Directorates') => [
+    n('sroot', '/u/', 'U', [
+      cat('sdir', heading, [
+        n('sdte', '/u/directorates/directorate-of-training/', 'Directorate of Training', [
+          n('sfac', '/u/directorates/directorate-of-training/faculty/', 'Faculty'),
+          n('sdc', '/u/directorates/directorate-of-training/contact/', 'Contact Us'),
+        ]),
+        n('sres', '/u/directorates/reserve-office/', 'Reserve Office'),
+        n('simso', '/u/directorates/imso/', 'IMSO'),
+        n('sqa', '/u/directorates/quality-office/', 'Quality Office'),
+      ]),
+    ]),
+  ]
+  const renamePairs = (changes: MergeChange[]) =>
+    new Map(
+      byKind(changes, 'url-rename').map(c =>
+        c.kind === 'url-rename' ? [c.menuNode.id, c.siteNode.id] : ['', ''],
+      ),
+    )
+
+  it('pairs pages renamed under a heading that was renamed too', () => {
+    const plan = buildMergePlan(menu(), site(), { rootId: 'root' })
+    const pairs = renamePairs(plan.changes)
+    expect(pairs.get('dte')).toBe('sdte')
+    expect(pairs.get('qa')).toBe('sqa')
+    expect(byKind(plan.changes, 'add-subtree')).toHaveLength(0)
+    expect(byKind(plan.changes, 'remove')).toHaveLength(0)
+    expect(byKind(plan.changes, 'move')).toHaveLength(0)
+    expect(plan.changes.filter(c => c.blockedReason)).toHaveLength(0)
+  })
+
+  it('offers the heading rename as a relabel that keeps your name by default', () => {
+    const plan = buildMergePlan(menu(), site(), { rootId: 'root' })
+    const relabel = plan.changes.find(c => c.id === 'relabel-heading:dept')!
+    expect(relabel.kind).toBe('relabel')
+    expect(relabel.title).toBe('Departments → Directorates')
+    expect(relabel.defaultOptionId).toBe('keep')
+    const taken = applyPlan(menu(), plan, { ...defaultDecisions(plan), [relabel.id]: 'take' }, { rootId: 'root' })
+    expect(findNode(taken.forest, 'dept')!.label).toBe('Directorates')
+  })
+
+  it('applies cleanly: every page keeps its slot and gets its new address', () => {
+    const plan = buildMergePlan(menu(), site(), { rootId: 'root' })
+    const result = applyPlan(menu(), plan, defaultDecisions(plan), { rootId: 'root' })
+    expect(result.blocked).toEqual([])
+    const dept = findNode(result.forest, 'dept')!
+    expect(dept.children.map(c => c.id)).toEqual(['dte', 'res', 'imso', 'qa'])
+    expect(findNode(result.forest, 'dte')!.href).toBe('/u/directorates/directorate-of-training/')
+    expect(findNode(result.forest, 'dte')!.label).toBe('Department of Training')
+    expect(findNode(result.forest, 'fac')!.href).toBe('/u/directorates/directorate-of-training/faculty/')
+    expect(findNode(result.forest, 'qa')!.href).toBe('/u/directorates/quality-office/')
+    expect(findDuplicateLinks(result.forest)).toEqual([])
+  })
+
+  it('pairs them when the heading kept its name', () => {
+    const plan = buildMergePlan(menu(), site('Departments'), { rootId: 'root' })
+    expect(renamePairs(plan.changes).get('dte')).toBe('sdte')
+    expect(plan.changes.some(c => c.id.startsWith('relabel-heading:'))).toBe(false)
+  })
+
+  it('pairs them when the heading is only in the menu', () => {
+    const flat = site()
+    flat[0].children = flat[0].children[0].children
+    const plan = buildMergePlan(menu(), flat, { rootId: 'root' })
+    const pairs = renamePairs(plan.changes)
+    expect(pairs.get('dte')).toBe('sdte')
+    expect(pairs.get('qa')).toBe('sqa')
+    expect(plan.changes.filter(c => c.blockedReason)).toHaveLength(0)
+  })
+
+  it('does not pair a heading on a single shared page', () => {
+    const m = [n('root', '/u/', 'U', [cat('h', 'Offices', [n('a', '/u/a/', 'A'), n('b', '/u/b/', 'B')])])]
+    const s = [n('sroot', '/u/', 'U', [cat('sh', 'Units', [n('sa', '/u/a/', 'A')]), n('sb', '/u/b/', 'B')])]
+    const plan = buildMergePlan(m, s, { rootId: 'root' })
+    expect(plan.changes.some(c => c.id.startsWith('relabel-heading:'))).toBe(false)
+  })
+})
+
+describe('buildMergePlan — sub-pages as rename evidence', () => {
+  it('pairs a page renamed beyond recognition and moved, by its sub-pages', () => {
+    const menu = [
+      n('root', '/r/', 'R', [
+        n('a', '/r/a/', 'A', [
+          n('old', '/r/a/dept-tne/', 'Dept. of T&E', [
+            n('k1', '/r/a/dept-tne/one/', 'One'),
+            n('k2', '/r/a/dept-tne/two/', 'Two'),
+          ]),
+        ]),
+        n('b', '/r/b/', 'B'),
+      ]),
+    ]
+    const site = [
+      n('sroot', '/r/', 'R', [
+        n('sa', '/r/a/', 'A'),
+        n('sb', '/r/b/', 'B', [
+          n('new', '/r/b/academic-operations/', 'Academic Operations', [
+            n('s1', '/r/b/academic-operations/one/', 'One'),
+            n('s2', '/r/b/academic-operations/two/', 'Two'),
+          ]),
+        ]),
+      ]),
+    ]
+    const plan = buildMergePlan(menu, site, { rootId: 'root' })
+    const rename = plan.changes.find(c => c.id === 'rename-url:old')!
+    expect(rename.kind === 'url-rename' && rename.siteNode.id).toBe('new')
+    expect(rename.kind === 'url-rename' && rename.confidence).toBe('medium')
+    const move = plan.changes.find(c => c.id === 'move:old')!
+    expect(move.kind === 'move' && move.toMenuParentId).toBe('b')
+    expect(move.dependsOn).toContain('rename-url:old')
+    expect(byKind(plan.changes, 'add-subtree')).toHaveLength(0)
+
+    const result = applyPlan(menu, plan, defaultDecisions(plan), { rootId: 'root' })
+    expect(result.blocked).toEqual([])
+    expect(findNode(result.forest, 'b')!.children.map(c => c.id)).toEqual(['old'])
+    expect(findNode(result.forest, 'k1')!.href).toBe('/r/b/academic-operations/one/')
+  })
+
+  it('lets sub-pages decide between two same-parent candidates', () => {
+    const menu = [
+      n('p', '/p/', 'P', [
+        n('r1', '/p/x1/', 'Alpha', [n('k1', '/p/x1/one/', 'One'), n('k2', '/p/x1/two/', 'Two')]),
+        n('r2', '/p/x2/', 'Beta'),
+      ]),
+    ]
+    const site = [
+      n('sp', '/p/', 'P', [
+        n('a1', '/p/y1/', 'Alphabet'),
+        n('a2', '/p/y2/', 'Gamma', [n('s1', '/p/y2/one/', 'One'), n('s2', '/p/y2/two/', 'Two')]),
+      ]),
+    ]
+    const plan = buildMergePlan(menu, site)
+    const r1 = plan.changes.find(c => c.id === 'rename-url:r1')!
+    expect(r1.kind === 'url-rename' && r1.siteNode.id).toBe('a2')
+  })
+
+  it('resolves a new child of a renamed page under that page', () => {
+    const menu = [n('p', '/p/', 'P', [n('old', '/p/old-name/', 'Old Name')])]
+    const site = [
+      n('sp', '/p/', 'P', [n('new', '/p/new-name/', 'New Name', [n('kid', '/p/new-name/kid/', 'Kid')])]),
+    ]
+    const plan = buildMergePlan(menu, site)
+    const add = byKind(plan.changes, 'add-subtree')[0]
+    expect(add.kind === 'add-subtree' && add.parentMenuNodeId).toBe('old')
+    expect(add.dependsOn).toEqual(['rename-url:old'])
+    expect(add.blockedReason).toBeUndefined()
+  })
+})
+
+describe('buildMergePlan — manual pairs', () => {
+  const menu = () => [
+    n('root', '/r/', 'R', [
+      n('a', '/r/a/', 'A', [n('old', '/r/a/xyzzy/', 'Xyzzy'), n('old2', '/r/a/plugh/', 'Plugh')]),
+      n('b', '/r/b/', 'B'),
+    ]),
+  ]
+  const site = () => [
+    n('sroot', '/r/', 'R', [
+      n('sa', '/r/a/', 'A', [n('sq', '/r/a/quux/', 'Quux'), n('sf', '/r/a/frob/', 'Frob')]),
+      n('sb', '/r/b/', 'B', [n('new', '/r/b/totally-different/', 'Totally Different')]),
+    ]),
+  ]
+
+  it('leaves unrelated pages unpaired without a manual pair', () => {
+    const plan = buildMergePlan(menu(), site(), { rootId: 'root' })
+    expect(byKind(plan.changes, 'url-rename')).toHaveLength(0)
+    expect(byKind(plan.changes, 'remove')).toHaveLength(2)
+    expect(byKind(plan.changes, 'add-subtree')).toHaveLength(3)
+  })
+
+  it('turns a manual pair into a rename, plus a move when the parent differs', () => {
+    const plan = buildMergePlan(menu(), site(), {
+      rootId: 'root',
+      manualPairs: [{ menuNodeId: 'old', siteHref: '/r/b/totally-different' }],
+    })
+    const rename = plan.changes.find(c => c.id === 'rename-url:old')!
+    expect(rename.kind === 'url-rename' && rename.manual).toBe(true)
+    expect(rename.options.map(o => o.id)).not.toContain('split')
+    const move = plan.changes.find(c => c.id === 'move:old')!
+    expect(move.kind === 'move' && move.toMenuParentId).toBe('b')
+
+    const result = applyPlan(menu(), plan, defaultDecisions(plan), { rootId: 'root' })
+    expect(result.blocked).toEqual([])
+    const moved = findNode(result.forest, 'old')!
+    expect(moved.href).toBe('/r/b/totally-different/')
+    expect(moved.label).toBe('Xyzzy')
+    expect(findNode(result.forest, 'b')!.children.map(c => c.id)).toEqual(['old'])
+  })
+
+  it('takes precedence over automatic pairing', () => {
+    const plan = buildMergePlan(menu(), site(), {
+      rootId: 'root',
+      manualPairs: [{ menuNodeId: 'old', siteHref: '/r/a/frob' }],
+    })
+    const rename = plan.changes.find(c => c.id === 'rename-url:old')!
+    expect(rename.kind === 'url-rename' && rename.siteNode.id).toBe('sf')
+    // The leftover one-and-one under A is still paired automatically.
+    const other = plan.changes.find(c => c.id === 'rename-url:old2')!
+    expect(other.kind === 'url-rename' && other.siteNode.id).toBe('sq')
+    expect(other.kind === 'url-rename' && other.manual).toBe(false)
+  })
+
+  it('ignores a pair whose pages are no longer in the plan', () => {
+    const plan = buildMergePlan(menu(), site(), {
+      rootId: 'root',
+      manualPairs: [{ menuNodeId: 'gone', siteHref: '/r/b/totally-different' }],
+    })
+    expect(byKind(plan.changes, 'url-rename')).toHaveLength(0)
+  })
+})

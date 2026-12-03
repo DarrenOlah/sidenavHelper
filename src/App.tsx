@@ -98,6 +98,7 @@ import {
   buildMergePlan,
   defaultDecisions,
   type Decisions,
+  type ManualPair,
 } from './lib/plan'
 import { findDuplicateLinks, unreachableLinkIds, type DuplicateGroup } from './lib/duplicates'
 import ReviewMode from './ReviewMode'
@@ -170,6 +171,10 @@ interface State {
   // review — which is what lets the change list keep a stable order and stable
   // ids while the user works through it.
   decisions: Decisions
+  // Pages the user paired by hand in the review ("this missing page is that
+  // new one"). An input to buildMergePlan, not a decision: a pair changes which
+  // changes exist at all. Cleared whenever decisions are.
+  manualPairs: ManualPair[]
   // Manual override for the compare scope (which site-index branch the menu is
   // diffed against). null = use the autodetected scope; '' = explicit whole
   // site index; any other value = an explicit branch prefix. Resets to null on
@@ -207,6 +212,7 @@ const INITIAL_STATE: State = {
   detectedSiteIndexUrl: '',
   detectedSiteIndexUrls: [],
   decisions: {},
+  manualPairs: [],
   manualScope: null,
   undoForest: null,
 }
@@ -271,7 +277,7 @@ export default function App() {
   const pasteRef = useRef<HTMLDivElement | null>(null)
   const sitePasteRef = useRef<HTMLDivElement | null>(null)
 
-  const { forest, rootId, headerText, rootMode, hrefMode, includeCss, includeJs, accentColor, detectedAccentColor, pageCount, maxDepth, parseError, previewCurrentPath, addedIds, siteUrl, detectedSiteUrl, detectedSiteUrls, isMenuPaste, siteIndexForest, siteIndexParseError, siteIndexUrl, detectedSiteIndexUrl, detectedSiteIndexUrls, decisions, manualScope, undoForest } = state
+  const { forest, rootId, headerText, rootMode, hrefMode, includeCss, includeJs, accentColor, detectedAccentColor, pageCount, maxDepth, parseError, previewCurrentPath, addedIds, siteUrl, detectedSiteUrl, detectedSiteUrls, isMenuPaste, siteIndexForest, siteIndexParseError, siteIndexUrl, detectedSiteIndexUrl, detectedSiteIndexUrls, decisions, manualPairs, manualScope, undoForest } = state
 
   const hasForest = forest.length > 0
   const detectedAccentName = ACCENT_PRESETS.find(p => p.hex === detectedAccentColor)?.name
@@ -335,6 +341,7 @@ export default function App() {
         detectedSiteIndexUrl: '',
         detectedSiteIndexUrls: [],
         decisions: {},
+        manualPairs: [],
         manualScope: null,
       }))
       setCompareMode(false)
@@ -395,6 +402,7 @@ export default function App() {
       detectedSiteIndexUrl: '',
       detectedSiteIndexUrls: [],
       decisions: {},
+      manualPairs: [],
       manualScope: null,
     }))
     // Exit compare mode whenever the menu changes — the previous comparison
@@ -448,6 +456,7 @@ export default function App() {
         // A fresh site index supersedes any previously-rejected entries —
         // they were keyed against the previous diff and may not match anymore.
         decisions: {},
+        manualPairs: [],
         // A fresh site index also clears any manual scope override — the new
         // index may have a different shape than the one the user scoped against.
         manualScope: null,
@@ -485,6 +494,7 @@ export default function App() {
       detectedSiteIndexUrl: '',
       detectedSiteIndexUrls: [],
       decisions: {},
+      manualPairs: [],
       manualScope: null,
     }))
     // Drop back to the default layout so the (now-only) site-index paste box
@@ -498,6 +508,21 @@ export default function App() {
   // stable (and reversible) while the user works through it.
   const handleSetDecision = (changeId: string, optionId: string) => {
     setState(s => ({ ...s, decisions: { ...s.decisions, [changeId]: optionId } }))
+  }
+
+  // Pair a missing menu page with a new site page by hand, or undo that. Either
+  // rebuilds the plan; decisions on surviving change ids are kept.
+  const handlePair = (menuNodeId: string, siteHref: string) => {
+    setState(s => ({
+      ...s,
+      manualPairs: [
+        ...s.manualPairs.filter(p => p.menuNodeId !== menuNodeId && p.siteHref !== siteHref),
+        { menuNodeId, siteHref },
+      ],
+    }))
+  }
+  const handleUnpair = (menuNodeId: string) => {
+    setState(s => ({ ...s, manualPairs: s.manualPairs.filter(p => p.menuNodeId !== menuNodeId) }))
   }
 
   // Commit the whole reviewed plan in one step. ReviewMode has already run
@@ -517,6 +542,7 @@ export default function App() {
       detectedSiteIndexUrl: '',
       detectedSiteIndexUrls: [],
       decisions: {},
+      manualPairs: [],
       manualScope: null,
     }))
     setCompareMode(false)
@@ -765,8 +791,8 @@ export default function App() {
   // list or re-keys a change out from under the user. Applying happens once, at
   // the end, in ReviewMode.
   const plan = useMemo(
-    () => (scopedSiteForest ? buildMergePlan(forest, scopedSiteForest, { rootId }) : null),
-    [forest, scopedSiteForest, rootId],
+    () => (scopedSiteForest ? buildMergePlan(forest, scopedSiteForest, { rootId, manualPairs }) : null),
+    [forest, scopedSiteForest, rootId, manualPairs],
   )
   // Seed defaults for any change the user hasn't touched. Keeping this out of
   // state means a rebuilt plan (new scope, new paste) picks up defaults for new
@@ -832,6 +858,8 @@ export default function App() {
             plan={plan}
             decisions={effectiveDecisions}
             onSetDecision={handleSetDecision}
+            onPair={handlePair}
+            onUnpair={handleUnpair}
             onCancel={handleClearSiteIndex}
             onApply={handleApplyPlan}
             settingsSummary={`Comparing within ${formatScopeLabel(menuScope)}`}

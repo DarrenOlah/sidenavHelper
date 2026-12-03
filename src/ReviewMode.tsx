@@ -18,7 +18,10 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   decisionFor,
+  hasPairingWork,
   isStaged,
+  pairingPool,
+  rankPairCandidates,
   planCounts,
   previewPlan,
   longestIncreasingSubsequence,
@@ -26,8 +29,11 @@ import {
   type Decisions,
   type MergeChange,
   type MergePlan,
+  type PairingPool,
   type PlanCounts,
+  type RenameMatch,
 } from './lib/plan'
+import { normalizeHrefForMatch } from './lib/diff'
 import { findDuplicateLinks } from './lib/duplicates'
 import { selectSubtree, type SitemapNode } from './lib/sitemap'
 
@@ -182,11 +188,18 @@ function PlanPane({
   decisions,
   cursor,
   onFocus,
+  pool,
+  matchUpActive,
+  onOpenMatchUp,
 }: {
   plan: MergePlan
   decisions: Decisions
+  // -1 while the match-up step is open, so no change row reads as focused.
   cursor: number
   onFocus: (index: number) => void
+  pool: PairingPool
+  matchUpActive: boolean
+  onOpenMatchUp: () => void
 }) {
   const activeRef = useRef<HTMLButtonElement | null>(null)
   useEffect(() => {
@@ -195,6 +208,35 @@ function PlanPane({
 
   return (
     <div className="space-y-3">
+      {hasPairingWork(pool) && (
+        <div>
+          <div className="flex items-baseline gap-2 mb-1">
+            <span className="text-[11px] font-semibold text-gray-700">0 MATCH UP</span>
+            <span className="text-[11px] text-gray-400">optional</span>
+          </div>
+          <p className="text-[10px] text-gray-400 mb-1.5 leading-snug">
+            Missing and new pages that may be the same page, renamed.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenMatchUp}
+            aria-current={matchUpActive ? 'step' : undefined}
+            className={`w-full text-left flex items-start gap-1.5 px-1.5 py-1 rounded text-[11px] border ${
+              matchUpActive
+                ? 'bg-blue-50 border-blue-300 text-blue-900'
+                : 'border-transparent text-gray-600 hover:bg-gray-50'
+            }`}
+          >
+            <span className="shrink-0 text-gray-400">⇄</span>
+            <span className="min-w-0 flex-1">
+              {pool.missing.length} missing · {pool.added.length} new
+              {pool.manual.length > 0 && (
+                <span className="text-blue-700"> · {pool.manual.length} paired by you</span>
+              )}
+            </span>
+          </button>
+        </div>
+      )}
       {PHASES.map(phase => {
         const rows = plan.changes
           .map((c, index) => ({ c, index }))
@@ -374,6 +416,243 @@ function ReorderContext({
   )
 }
 
+// ── Manual pairing ──────────────────────────────────────────────────────────
+
+function pathOf(href: string): string {
+  try {
+    return new URL(href, 'https://x.invalid').pathname
+  } catch {
+    return href
+  }
+}
+
+function MatchChip({ match }: { match: RenameMatch }) {
+  if (match.confidence === null) return null
+  const likely = match.confidence !== 'low'
+  return (
+    <span
+      title={match.reason}
+      className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded border ${
+        likely
+          ? 'text-green-700 bg-green-50 border-green-200'
+          : 'text-gray-600 bg-gray-50 border-gray-300'
+      }`}
+    >
+      {likely ? 'likely' : 'possible'}
+    </span>
+  )
+}
+
+function PageLine({ label, href }: { label: string; href: string }) {
+  return (
+    <span className="min-w-0 flex-1">
+      <span className="block text-xs text-gray-800 truncate" title={label}>
+        {label}
+      </span>
+      <code className="block text-[10px] font-mono text-gray-500 truncate" title={href}>
+        {pathOf(href)}
+      </code>
+    </span>
+  )
+}
+
+// The optional first step: put the pages the site index dropped beside the
+// pages it gained, and let the user say which are the same page. Automatic
+// pairing only ever looks under one parent and needs some textual or
+// structural clue; this is the escape hatch for everything it cannot see.
+function MatchUpPane({
+  pool,
+  onPair,
+  onUnpair,
+  onContinue,
+}: {
+  pool: PairingPool
+  onPair: (menuNodeId: string, siteHref: string) => void
+  onUnpair: (menuNodeId: string) => void
+  onContinue: () => void
+}) {
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const selected =
+    pool.missing.find(m => m.menuNode.id === selectedId) ?? pool.missing[0] ?? null
+  const ranked = selected
+    ? rankPairCandidates(selected.menuNode, pool.added, a => a.siteNode, 'menu')
+    : []
+  const canPair = pool.missing.length > 0 && pool.added.length > 0
+
+  return (
+    <div className="flex flex-col h-full">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-gray-700">
+          <span className="text-base leading-none">⇄</span>
+          MATCH UP PAGES
+        </span>
+        <span className="text-[11px] text-gray-400">optional</span>
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-auto pr-1">
+        <h3 className="text-sm font-semibold text-gray-900">Are any of these the same page?</h3>
+        <p className="mt-1.5 text-xs text-gray-600 leading-relaxed">
+          On the left are pages in your menu that the site index no longer has; on the right,
+          pages the site index has that your menu doesn’t. If a page was only renamed or moved,
+          pair it with its new version — your entry keeps its label, sub-pages and position and
+          takes the new address. Anything you leave unpaired is reviewed as a separate removal or
+          addition.
+        </p>
+
+        {canPair ? (
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            <div className="min-w-0">
+              <div className="text-[10px] uppercase tracking-wide text-red-700 mb-1">
+                Missing from site index · {pool.missing.length}
+              </div>
+              <ul className="space-y-1">
+                {pool.missing.map(m => {
+                  const active = selected?.menuNode.id === m.menuNode.id
+                  return (
+                    <li key={m.id}>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedId(m.menuNode.id)}
+                        aria-pressed={active}
+                        className={`w-full text-left flex items-start gap-2 rounded border px-2 py-1 ${
+                          active
+                            ? 'border-blue-300 bg-blue-50/60'
+                            : 'border-gray-200 hover:bg-gray-50'
+                        }`}
+                      >
+                        <span className={`shrink-0 text-xs ${active ? 'text-blue-600' : 'text-gray-300'}`}>
+                          {active ? '▸' : '•'}
+                        </span>
+                        <PageLine label={m.menuNode.label} href={m.menuNode.href} />
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+            <div className="min-w-0">
+              <div className="text-[10px] uppercase tracking-wide text-green-700 mb-1 truncate">
+                New in site index · best match first
+              </div>
+              <ul className="space-y-1">
+                {ranked.map(({ candidate: a, match }) => (
+                  <li
+                    key={a.id}
+                    className="flex items-start gap-2 rounded border border-gray-200 px-2 py-1"
+                  >
+                    <PageLine label={a.siteNode.label} href={a.siteNode.href} />
+                    <MatchChip match={match} />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        selected && onPair(selected.menuNode.id, normalizeHrefForMatch(a.siteNode.href))
+                      }
+                      className="shrink-0 text-[11px] px-2 py-0.5 rounded border border-blue-300 text-blue-700 hover:bg-blue-50"
+                      title={selected ? `Pair with “${selected.menuNode.label}”` : undefined}
+                    >
+                      Pair
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        ) : (
+          <p className="mt-3 text-[11px] text-gray-500">
+            Nothing left to pair — every missing page has been matched or there are no new pages
+            to match it with.
+          </p>
+        )}
+
+        {pool.manual.length > 0 && (
+          <div className="mt-4">
+            <div className="text-[10px] uppercase tracking-wide text-blue-700 mb-1">
+              Paired by you · {pool.manual.length}
+            </div>
+            <ul className="space-y-1">
+              {pool.manual.map(r => (
+                <li
+                  key={r.id}
+                  className="flex items-center gap-2 rounded border border-blue-200 bg-blue-50/40 px-2 py-1"
+                >
+                  <span className="min-w-0 flex-1 text-xs text-gray-800 truncate">
+                    {r.menuNode.label} <span className="text-gray-400">⇄</span> {r.siteLabel}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onUnpair(r.menuNode.id)}
+                    className="shrink-0 text-[11px] px-2 py-0.5 rounded border border-gray-300 text-gray-600 hover:bg-gray-50"
+                  >
+                    Unpair
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+
+      <div className="mt-3 pt-2 border-t border-gray-100 flex items-center">
+        <div className="flex-1" />
+        <button
+          type="button"
+          onClick={onContinue}
+          className="px-2.5 py-1 text-[11px] rounded border border-gray-300 text-gray-700 hover:bg-gray-50"
+        >
+          Continue to changes ▶
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// "Same page as…" on a single removal or addition: the few likeliest
+// counterparts, with a way out to the full side-by-side list.
+function PairSuggestions({
+  heading,
+  rows,
+  poolSize,
+  onOpenMatchUp,
+}: {
+  heading: string
+  rows: Array<{ key: string; label: string; href: string; match: RenameMatch; pair: () => void }>
+  poolSize: number
+  onOpenMatchUp: () => void
+}) {
+  const likely = rows.filter(r => r.match.confidence !== null).slice(0, 3)
+  return (
+    <div className="mt-3 rounded border border-blue-200 bg-blue-50/30 p-2">
+      <div className="text-[10px] uppercase tracking-wide text-blue-700 mb-1">{heading}</div>
+      {likely.length > 0 ? (
+        <ul className="space-y-1">
+          {likely.map(r => (
+            <li key={r.key} className="flex items-start gap-2 rounded border border-gray-200 bg-white px-2 py-1">
+              <PageLine label={r.label} href={r.href} />
+              <MatchChip match={r.match} />
+              <button
+                type="button"
+                onClick={r.pair}
+                className="shrink-0 text-[11px] px-2 py-0.5 rounded border border-blue-300 text-blue-700 hover:bg-blue-50"
+              >
+                Same page
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-[11px] text-gray-500">No obvious match among the {poolSize} candidates.</p>
+      )}
+      <button
+        type="button"
+        onClick={onOpenMatchUp}
+        className="mt-1.5 text-[11px] text-blue-700 hover:underline"
+      >
+        Compare all {poolSize} in Match up ▸
+      </button>
+    </div>
+  )
+}
+
 // Terminal step, reached by advancing past the last change. Without it the
 // final Accept has nowhere to go and appears to do nothing.
 function CompletionPane({
@@ -456,6 +735,10 @@ function DetailPane({
   onPrev,
   onNext,
   onSkip,
+  pool,
+  onPair,
+  onUnpair,
+  onOpenMatchUp,
 }: {
   change: MergeChange | undefined
   index: number
@@ -466,6 +749,10 @@ function DetailPane({
   onPrev: () => void
   onNext: () => void
   onSkip: () => void
+  pool: PairingPool
+  onPair: (menuNodeId: string, siteHref: string) => void
+  onUnpair: (menuNodeId: string) => void
+  onOpenMatchUp: () => void
 }) {
   if (!change) {
     return (
@@ -499,9 +786,13 @@ function DetailPane({
 
         {change.kind === 'url-rename' && (
           <>
-            <div className="mt-2">
-              <ConfidenceChip level={change.confidence} />
-            </div>
+            {/* A pair you made by hand is not a guess; a confidence rating on it
+                would read as the tool second-guessing you. */}
+            {!change.manual && (
+              <div className="mt-2">
+                <ConfidenceChip level={change.confidence} />
+              </div>
+            )}
             <BeforeAfter
               beforeLabel={change.menuNode.label}
               beforeHref={change.menuNode.href}
@@ -557,6 +848,53 @@ function DetailPane({
         )}
 
         {'siteNode' in change && <SiteContext siteNode={change.siteNode} siteParents={siteParents} />}
+
+        {change.kind === 'url-rename' && change.manual && (
+          <div className="mt-3 flex items-center gap-2 rounded border border-blue-200 bg-blue-50/40 p-2 text-[11px] text-blue-900">
+            <span className="flex-1">You paired these by hand.</span>
+            <button
+              type="button"
+              onClick={() => onUnpair(change.menuNode.id)}
+              className="shrink-0 px-2 py-0.5 rounded border border-gray-300 bg-white text-gray-600 hover:bg-gray-50"
+            >
+              Unpair
+            </button>
+          </div>
+        )}
+        {change.kind === 'remove' && pool.added.length > 0 && (
+          <PairSuggestions
+            heading="Or is it one of the new pages, renamed?"
+            poolSize={pool.added.length}
+            onOpenMatchUp={onOpenMatchUp}
+            rows={rankPairCandidates(change.menuNode, pool.added, a => a.siteNode, 'menu').map(
+              ({ candidate: a, match }) => ({
+                key: a.id,
+                label: a.siteNode.label,
+                href: a.siteNode.href,
+                match,
+                pair: () => onPair(change.menuNode.id, normalizeHrefForMatch(a.siteNode.href)),
+              }),
+            )}
+          />
+        )}
+        {change.kind === 'add-subtree' &&
+          change.siteNode.href.trim() !== '' &&
+          pool.missing.length > 0 && (
+            <PairSuggestions
+              heading="Or is it one of your missing pages, renamed?"
+              poolSize={pool.missing.length}
+              onOpenMatchUp={onOpenMatchUp}
+              rows={rankPairCandidates(change.siteNode, pool.missing, m => m.menuNode, 'site').map(
+                ({ candidate: m, match }) => ({
+                  key: m.id,
+                  label: m.menuNode.label,
+                  href: m.menuNode.href,
+                  match,
+                  pair: () => onPair(m.menuNode.id, normalizeHrefForMatch(change.siteNode.href)),
+                }),
+              )}
+            />
+          )}
 
         {blocked && (
           <div className="mt-3 rounded border border-amber-300 bg-amber-50 p-2 text-[11px] text-amber-800">
@@ -757,6 +1095,10 @@ export interface ReviewModeProps {
   plan: MergePlan
   decisions: Decisions
   onSetDecision: (changeId: string, optionId: string) => void
+  // Manual pairing. The pairs themselves live in App because they are an input
+  // to buildMergePlan; this component only asks for them to change.
+  onPair: (menuNodeId: string, siteHref: string) => void
+  onUnpair: (menuNodeId: string) => void
   onCancel: () => void
   onApply: (forest: SitemapNode[]) => void
   // Site-index URL + compare-scope controls, injected by App so this component
@@ -773,6 +1115,8 @@ export default function ReviewMode({
   plan,
   decisions,
   onSetDecision,
+  onPair,
+  onUnpair,
   onCancel,
   onApply,
   settings,
@@ -782,13 +1126,25 @@ export default function ReviewMode({
   const [showSettings, setShowSettings] = useState(false)
   const changes = plan.changes
   const total = changes.length
+
+  const pool = useMemo(() => pairingPool(plan), [plan])
+  // Match up is the first step when there is something on both sides to match;
+  // it is never required — "Continue" or any change row leaves it.
+  const [matchUpRaw, setMatchUp] = useState(
+    () => pool.missing.length > 0 && pool.added.length > 0,
+  )
+  const matchUpOpen = matchUpRaw && hasPairingWork(pool)
+  // Pairing or unpairing rebuilds the plan, so the change it produced has a
+  // new index. Track it by id until the user navigates.
+  const [followId, setFollowId] = useState<string | null>(null)
+  const followIndex = followId ? changes.findIndex(c => c.id === followId) : -1
   // Clamp during render rather than in an effect: rebuilding the plan (a scope
   // change, a re-paste) can shorten the list underneath the cursor, and
   // correcting that with setState would cost an extra render pass.
   //
   // `cursor === total` is the terminal "all reviewed" step, so advancing past
   // the last change lands somewhere real instead of appearing to do nothing.
-  const cursor = Math.min(cursorRaw, total)
+  const cursor = followIndex >= 0 ? followIndex : Math.min(cursorRaw, total)
   const atEnd = total > 0 && cursor >= total
   const change = changes[cursor]
 
@@ -834,7 +1190,19 @@ export default function ReviewMode({
     treeRef.current?.querySelector('[data-focused="true"]')?.scrollIntoView({ block: 'center' })
   }, [cursor])
 
-  const go = (next: number) => setCursor(Math.max(0, Math.min(next, total)))
+  const go = (next: number) => {
+    setFollowId(null)
+    setMatchUp(false)
+    setCursor(Math.max(0, Math.min(next, total)))
+  }
+  const pairFromDetail = (menuNodeId: string, siteHref: string) => {
+    onPair(menuNodeId, siteHref)
+    setFollowId(`rename-url:${menuNodeId}`)
+  }
+  const unpairFromDetail = (menuNodeId: string) => {
+    onUnpair(menuNodeId)
+    setFollowId(`remove:${menuNodeId}`)
+  }
 
   const handleSkip = () => {
     if (!change) return
@@ -897,7 +1265,7 @@ export default function ReviewMode({
           Consolidated automatically:{' '}
           {[
             plan.suppressed.moveArtifacts > 0 &&
-              `${plan.suppressed.moveArtifacts} move${plan.suppressed.moveArtifacts === 1 ? '' : 's'} caused by a heading gaining its own address`,
+              `${plan.suppressed.moveArtifacts} move${plan.suppressed.moveArtifacts === 1 ? '' : 's'} that only followed a parent page’s new address`,
             plan.suppressed.absorbedAdds > 0 &&
               `${plan.suppressed.absorbedAdds} sub-page${plan.suppressed.absorbedAdds === 1 ? '' : 's'} folded into their parent`,
             plan.suppressed.duplicateLinks > 0 &&
@@ -912,14 +1280,22 @@ export default function ReviewMode({
       {/* Three panes */}
       <div className="flex flex-col lg:flex-row gap-4 p-4">
         <div className="lg:w-64 lg:shrink-0 max-h-[70vh] overflow-auto border border-gray-200 rounded-lg p-2">
-          <PlanPane plan={plan} decisions={decisions} cursor={cursor} onFocus={go} />
+          <PlanPane
+            plan={plan}
+            decisions={decisions}
+            cursor={matchUpOpen ? -1 : cursor}
+            onFocus={go}
+            pool={pool}
+            matchUpActive={matchUpOpen}
+            onOpenMatchUp={() => setMatchUp(true)}
+          />
           {total > 0 && (
             <button
               type="button"
               onClick={() => go(total)}
-              aria-current={atEnd ? 'step' : undefined}
+              aria-current={atEnd && !matchUpOpen ? 'step' : undefined}
               className={`mt-3 w-full text-left px-1.5 py-1 rounded text-[11px] border ${
-                atEnd
+                atEnd && !matchUpOpen
                   ? 'bg-blue-50 border-blue-300 text-blue-900'
                   : 'border-transparent text-gray-500 hover:bg-gray-50'
               }`}
@@ -930,7 +1306,9 @@ export default function ReviewMode({
         </div>
 
         <div className="flex-1 min-w-0 max-h-[70vh] border border-gray-200 rounded-lg p-3">
-          {atEnd ? (
+          {matchUpOpen ? (
+            <MatchUpPane pool={pool} onPair={onPair} onUnpair={onUnpair} onContinue={() => go(0)} />
+          ) : atEnd ? (
             <CompletionPane
               counts={counts}
               total={total}
@@ -949,6 +1327,10 @@ export default function ReviewMode({
               onPrev={() => go(cursor - 1)}
               onNext={() => go(cursor + 1)}
               onSkip={handleSkip}
+              pool={pool}
+              onPair={pairFromDetail}
+              onUnpair={unpairFromDetail}
+              onOpenMatchUp={() => setMatchUp(true)}
             />
           )}
         </div>
