@@ -110,13 +110,11 @@ export type MergeChange =
       siteLabel: string
       confidence: Confidence
       matchReason: string
-      // Paired by hand (BuildPlanOptions.manualPairs). Undone by unpairing,
-      // so it offers no 'split'.
+      // Paired by hand (BuildPlanOptions.manualPairs). "Not the same page" is
+      // never an option here, for any pair: it is Unpair in the review, which
+      // rebuilds the plan (BuildPlanOptions.rejectedPairs) so the pair stops
+      // being offered as one at all.
       manual?: boolean
-      // Needed only by the 'split' option, which falls back to remove + add.
-      parentMenuNodeId: string | null
-      siteSiblingHrefs: string[]
-      siteSiblingIndex: number
     })
   | (ChangeBase & {
       kind: 'add-subtree'
@@ -127,12 +125,21 @@ export type MergeChange =
       descendantCount: number
       siteSiblingHrefs: string[]
       siteSiblingIndex: number
+      // Ids the inserted copy takes: `${insertIdPrefix}${siteId}` per node.
+      // Fixed at plan time so a move can name a page this change creates.
+      insertIdPrefix?: string
+      // Pages under this one in the index that are already in the menu. They
+      // are left out of the copy and moved under it by their own changes.
+      adoptedCount?: number
     })
   | (ChangeBase & {
       kind: 'move'
       menuNode: SitemapNode
       toMenuParentId: string | null
       toMenuParentLabel: string
+      // Where the index puts it among its new siblings. Absent: appended.
+      siteSiblingHrefs?: string[]
+      siteSiblingIndex?: number
     })
   | (ChangeBase & {
       kind: 'reorder'
@@ -181,6 +188,17 @@ export interface MergePlan {
     absorbedAdds: number
     autoHomeRelabels: number
   }
+  // Pairs too weakly evidenced to connect on their own: offered in Match up,
+  // left as a separate removal and addition until the user says otherwise.
+  suggestedPairs: SuggestedPair[]
+}
+
+export interface SuggestedPair {
+  removeId: string
+  addId: string
+  menuNode: SitemapNode
+  siteNode: SitemapNode
+  match: RenameMatch
 }
 
 // changeId → selected option id.
@@ -216,11 +234,6 @@ const TAKE_LABEL: ChangeOption = {
   id: 'take-label',
   label: 'Adopt new URL and label',
   description: "Use the site index's address and page name.",
-}
-const SPLIT: ChangeOption = {
-  id: 'split',
-  label: 'Not the same page',
-  description: 'Treat these as an unrelated removal and addition instead.',
 }
 const KEEP_MY_LABEL: ChangeOption = {
   id: 'keep',
@@ -476,6 +489,10 @@ export interface BuildPlanOptions {
   // since the user's word is the evidence. A pair whose removal or addition is
   // no longer in the plan (new paste, new scope) is ignored.
   manualPairs?: readonly ManualPair[]
+  // Automatic pairs the user undid: "these are NOT the same page". Never
+  // paired again automatically — by name, by sub-pages, or as a suggestion —
+  // though the user can still pair them by hand.
+  rejectedPairs?: readonly ManualPair[]
 }
 
 export interface ManualPair {
@@ -485,12 +502,20 @@ export interface ManualPair {
   siteHref: string
 }
 
+// Salts the ids of pages a plan inserts, so two plans never hand out the same
+// id — the menu keeps them after Apply, and the next plan inserts beside them.
+let planCount = 0
+
 export function buildMergePlan(
   menuForest: SitemapNode[],
   siteForest: SitemapNode[],
   options: BuildPlanOptions = {},
 ): MergePlan {
-  const diff = diffForests(menuForest, siteForest)
+  const rejected = new Set((options.rejectedPairs ?? []).map(p => `${p.menuNodeId}|${p.siteHref}`))
+  const isRejected = (menuNode: SitemapNode, siteNode: SitemapNode): boolean =>
+    rejected.has(`${menuNode.id}|${normalizeHrefForMatch(siteNode.href)}`)
+  const diff = diffForests(menuForest, siteForest, { rejectLabelPair: isRejected })
+  const insertSalt = `ins${++planCount}`
   const menuIndex = indexForest(menuForest)
   const siteIndex = indexForest(siteForest)
 
@@ -543,8 +568,14 @@ export function buildMergePlan(
     const siteHref = normalizeHrefForMatch(entry.siteNode.href)
     if (!siteHref) continue
 
+    // Several nested headings can qualify — every heading inside the right one
+    // has its pages under the new URL too. Rank by what actually identifies the
+    // heading: the same name first, then how many of the pages under the new
+    // URL it holds (the inner one holds a subset), and depth only to break a
+    // tie, which is the case of a menu-only grouping wrapped round the heading.
+    const siteLabel = entry.siteNode.label.trim().toLowerCase()
     let best: SitemapNode | null = null
-    let bestDepth = -1
+    let bestRank: [number, number, number] = [-1, -1, -1]
     for (const category of menuCategories) {
       // Only weigh internal pages: a logical group commonly also holds a couple
       // of off-site links, and those legitimately sit outside the prefix.
@@ -556,10 +587,19 @@ export function buildMergePlan(
         normalizeHrefForMatch(d.href).startsWith(siteHref + '/'),
       )
       if (!allUnder) continue
-      const depth = countAncestors(menuIndex, category)
-      if (depth > bestDepth) {
+      const rank: [number, number, number] = [
+        category.label.trim().toLowerCase() === siteLabel ? 1 : 0,
+        internal.length,
+        countAncestors(menuIndex, category),
+      ]
+      const better = rank[0] !== bestRank[0]
+        ? rank[0] > bestRank[0]
+        : rank[1] !== bestRank[1]
+          ? rank[1] > bestRank[1]
+          : rank[2] > bestRank[2]
+      if (better) {
         best = category
-        bestDepth = depth
+        bestRank = rank
       }
     }
     if (!best) continue
@@ -645,9 +685,6 @@ export function buildMergePlan(
     // offering both is a decision the user cannot get wrong or right.
     const labelsIdentical = pair.menuNode.label.trim() === pair.siteNode.label.trim()
 
-    const siteParent = siteIndex.get(pair.siteNode.id)?.parent ?? null
-    const siteSiblings = siteParent ? siteParent.children : siteForest
-
     const a2Change: MergeChange = {
       id: `rename-url:${pair.menuNode.id}`,
       kind: 'url-rename',
@@ -658,7 +695,7 @@ export function buildMergePlan(
       ...labelMatchedRenameText(pair.menuNode, pair.siteNode, samePlace),
       dependsOn: [],
       defaultOptionId: labelsIdentical ? ACCEPT.id : KEEP_LABEL.id,
-      options: labelsIdentical ? [ACCEPT, SPLIT, SKIP] : [KEEP_LABEL, TAKE_LABEL, SPLIT, SKIP],
+      options: labelsIdentical ? [ACCEPT, SKIP] : [KEEP_LABEL, TAKE_LABEL, SKIP],
       // Nothing is being folded away: the raw diff emitted no entry at all for
       // this pair. (Rule B uses 2 because it absorbs a remove AND an add.)
       absorbedCount: 1,
@@ -666,11 +703,6 @@ export function buildMergePlan(
       siteNode: pair.siteNode,
       newHref: pair.siteNode.href,
       siteLabel: pair.siteNode.label,
-      // Only the 'split' option reads these. Splitting means "these are
-      // unrelated after all", so the site's copy takes the old node's slot.
-      parentMenuNodeId: menuIndex.get(pair.menuNode.id)?.parent?.id ?? null,
-      siteSiblingHrefs: siteSiblings.map(c => normalizeHrefForMatch(c.href)),
-      siteSiblingIndex: siteSiblings.indexOf(pair.siteNode),
     }
     changes.push(a2Change)
     labelMatchedRenames.push({ change: a2Change, menuPath: pair.menuPath, sitePath: pair.sitePath })
@@ -697,18 +729,38 @@ export function buildMergePlan(
     if (node.href.trim() === '') siteCategories.push(node)
   }
   const usedSiteCategoryIds = new Set<string>()
+  // Disabled AND renamed in the same edit: no name to go by, so the pages under
+  // it are the evidence, as for a renamed heading below. Removing it instead
+  // would take those pages with it, and they are all still in the index.
+  const demotedUnderNewName = new Map<string, { menuNode: SitemapNode; shared: number }>()
+  const sharedUnderHeading = (menuNode: SitemapNode, heading: SitemapNode): number => {
+    const kidSites = menuNode.children
+      .map(c => siteByMenuId.get(c.id))
+      .filter((x): x is SitemapNode => x !== undefined)
+    const shared = kidSites.filter(x => siteIndex.get(x.id)?.parent?.id === heading.id).length
+    return shared >= MIN_SHARED_CHILDREN && shared * 2 > kidSites.length ? shared : 0
+  }
   for (const rm of removeEntries) {
     if (rm.kind !== 'removed') continue
     if (consumedRemoveIds.has(rm.id)) continue
     const menuNode = rm.menuNode
     const menuLabel = menuNode.label.trim().toLowerCase()
     const menuPath = menuPathOf(menuIndex, menuNode)
-    const siteNode = siteCategories.find(
-      s =>
-        !usedSiteCategoryIds.has(s.id) &&
-        s.label.trim().toLowerCase() === menuLabel &&
-        pathsEqual(menuPathOf(siteIndex, s), menuPath),
+    const samePlace = siteCategories.filter(
+      s => !usedSiteCategoryIds.has(s.id) && pathsEqual(menuPathOf(siteIndex, s), menuPath),
     )
+    let siteNode = samePlace.find(s => s.label.trim().toLowerCase() === menuLabel) ?? null
+    if (!siteNode) {
+      let bestShared = 0
+      for (const s of samePlace) {
+        const shared = sharedUnderHeading(menuNode, s)
+        if (shared > bestShared) {
+          siteNode = s
+          bestShared = shared
+        }
+      }
+      if (siteNode) demotedUnderNewName.set(siteNode.id, { menuNode, shared: bestShared })
+    }
     if (!siteNode) continue
     usedSiteCategoryIds.add(siteNode.id)
     consumedRemoveIds.add(rm.id)
@@ -758,6 +810,22 @@ export function buildMergePlan(
   // URL-path position, the only identity an href-less node has. A heading the
   // menu only has because a demote above turns it into one depends on that.
   const menuHeadingBySiteId = new Map<string, { menuNodeId: string; dependsOn: string | null }>()
+  // A heading about to become a page is a URL level already: the pages and
+  // headings under it are placed against its new address, not past it.
+  const promotedHref = new Map<string, string>()
+  for (const c of changes) {
+    if (c.kind === 'promote') promotedHref.set(c.menuNode.id, normalizeHrefForMatch(c.newHref))
+  }
+  const menuPathPromoted = (node: SitemapNode): string[] => {
+    const path: string[] = []
+    let cur = menuIndex.get(node.id)?.parent ?? null
+    while (cur) {
+      const h = promotedHref.get(cur.id) ?? normalizeHrefForMatch(cur.href)
+      if (h) path.unshift(h)
+      cur = menuIndex.get(cur.id)?.parent ?? null
+    }
+    return path
+  }
   {
     const menuHeadingByKey = new Map<string, { menuNodeId: string; dependsOn: string | null }>()
     const demotedIds = new Set(
@@ -766,7 +834,8 @@ export function buildMergePlan(
     for (const { node } of menuIndex.values()) {
       const demoted = demotedIds.has(node.id)
       if (node.href.trim() !== '' && !demoted) continue
-      const key = categoryKey(menuPathOf(menuIndex, node), node.label)
+      if (promotedHref.has(node.id)) continue
+      const key = categoryKey(menuPathPromoted(node), node.label)
       if (menuHeadingByKey.has(key)) continue
       menuHeadingByKey.set(key, { menuNodeId: node.id, dependsOn: demoted ? `demote:${node.id}` : null })
     }
@@ -775,18 +844,33 @@ export function buildMergePlan(
       const hit = menuHeadingByKey.get(categoryKey(menuPathOf(siteIndex, node), node.label))
       if (hit) menuHeadingBySiteId.set(node.id, hit)
     }
+    for (const [siteId, { menuNode, shared }] of demotedUnderNewName) {
+      if (menuHeadingBySiteId.has(siteId)) continue
+      menuHeadingBySiteId.set(siteId, { menuNodeId: menuNode.id, dependsOn: `demote:${menuNode.id}` })
+      renamedHeadings.push({ menuHeading: menuNode, siteLabel: siteIndex.get(siteId)!.node.label, shared })
+    }
 
     // A renamed heading ("Departments" → "Directorates") has no name to pair by.
     // What identifies it is its contents: same URL-path position, and the pages
     // the two trees already agree on sit directly under it on both sides. Only
     // pages matched before any rename pairing count, so this never rests on a
     // guess made further down.
+    pairRenamedHeadings(id => siteByMenuId.get(id))
+  }
+  // Separate from the block above because it runs twice: once on the pages the
+  // trees agree on outright, and again after Rule B, when pages under a heading
+  // that were renamed as well (slug and all) have been paired too.
+  function pairRenamedHeadings(
+    siteOf: (menuId: string) => SitemapNode | undefined,
+    readPath: (path: string[]) => string[] = p => p,
+  ): SitemapNode[] {
+    const paired: SitemapNode[] = []
     const pairedMenuHeadingIds = new Set(Array.from(menuHeadingBySiteId.values(), h => h.menuNodeId))
     const candidates: Array<{ menuHeading: SitemapNode; siteHeading: SitemapNode; shared: number }> = []
     for (const { node: menuHeading } of menuIndex.values()) {
-      if (menuHeading.href.trim() !== '' || pairedMenuHeadingIds.has(menuHeading.id)) continue
+      if (menuHeading.href.trim() !== '' || pairedMenuHeadingIds.has(menuHeading.id) || promotedHref.has(menuHeading.id)) continue
       const kidSites = menuHeading.children
-        .map(c => siteByMenuId.get(c.id))
+        .map(c => siteOf(c.id))
         .filter((s): s is SitemapNode => s !== undefined)
       if (kidSites.length < MIN_SHARED_CHILDREN) continue
       const tally = new Map<string, number>()
@@ -798,7 +882,7 @@ export function buildMergePlan(
         if (menuHeadingBySiteId.has(siteHeadingId)) continue
         if (shared < MIN_SHARED_CHILDREN || shared * 2 <= kidSites.length) continue
         const siteHeading = siteIndex.get(siteHeadingId)!.node
-        if (!pathsEqual(menuPathOf(siteIndex, siteHeading), menuPathOf(menuIndex, menuHeading))) continue
+        if (!pathsEqual(menuPathOf(siteIndex, siteHeading), readPath(menuPathPromoted(menuHeading)))) continue
         candidates.push({ menuHeading, siteHeading, shared })
       }
     }
@@ -807,10 +891,12 @@ export function buildMergePlan(
       if (pairedMenuHeadingIds.has(menuHeading.id) || menuHeadingBySiteId.has(siteHeading.id)) continue
       pairedMenuHeadingIds.add(menuHeading.id)
       menuHeadingBySiteId.set(siteHeading.id, { menuNodeId: menuHeading.id, dependsOn: null })
+      paired.push(menuHeading)
       if (menuHeading.label.trim().toLowerCase() !== siteHeading.label.trim().toLowerCase()) {
         renamedHeadings.push({ menuHeading, siteLabel: siteHeading.label, shared })
       }
     }
+    return paired
   }
   const matchedMenuHeadingIds = new Set(Array.from(menuHeadingBySiteId.values(), h => h.menuNodeId))
   // The menu-side counterpart of how an add's parent is resolved: the nearest
@@ -821,7 +907,7 @@ export function buildMergePlan(
   // linked page above it) made every rename under such a heading unpairable.
   const menuEffectiveParent = (node: SitemapNode): SitemapNode | null => {
     let cur = menuIndex.get(node.id)?.parent ?? null
-    while (cur && cur.href.trim() === '' && !matchedMenuHeadingIds.has(cur.id)) {
+    while (cur && cur.href.trim() === '' && !matchedMenuHeadingIds.has(cur.id) && !promotedHref.has(cur.id)) {
       cur = menuIndex.get(cur.id)?.parent ?? null
     }
     return cur
@@ -934,9 +1020,7 @@ export function buildMergePlan(
       // say). A relocated one stays where it is, so that is the move's concern.
       dependsOn: relocated ? [] : target.dependsOn,
       defaultOptionId: KEEP_LABEL.id,
-      // A manual pair is undone by unpairing it, which rebuilds the plan; a
-      // 'split' here would only half-undo it at apply time.
-      options: manual ? [KEEP_LABEL, TAKE_LABEL, SKIP] : [KEEP_LABEL, TAKE_LABEL, SPLIT, SKIP],
+      options: [KEEP_LABEL, TAKE_LABEL, SKIP],
       absorbedCount: 2,
       menuNode,
       siteNode,
@@ -945,13 +1029,6 @@ export function buildMergePlan(
       confidence: manual ? 'high' : match.confidence ?? 'low',
       matchReason: manual ? 'you paired them' : match.reason,
       manual,
-      // Only 'split' reads these: the site's copy takes the old node's slot,
-      // or the slot the index gives it when the page moved anyway.
-      parentMenuNodeId: relocated
-        ? target.parentMenuNodeId
-        : menuIndex.get(menuNode.id)?.parent?.id ?? null,
-      siteSiblingHrefs: target.entry.siteSiblingHrefs,
-      siteSiblingIndex: target.entry.siteSiblingIndex,
     })
 
     if (relocated) {
@@ -993,6 +1070,7 @@ export function buildMergePlan(
   }
 
   // 2. Names (plus sub-pages as a tiebreaker), same effective parent.
+  const lowPairs: Array<{ r: DiffEntry & { kind: 'removed' }; a: AddTarget; match: RenameMatch }> = []
   const removeBuckets = new Map<string, Array<DiffEntry & { kind: 'removed' }>>()
   for (const e of freeRemoves()) {
     const key = removeKey(e.menuNode)
@@ -1016,6 +1094,7 @@ export function buildMergePlan(
     const candidates: Candidate[] = []
     for (let i = 0; i < removesHere.length; i++) {
       for (let j = 0; j < addsHere.length; j++) {
+        if (isRejected(removesHere[i].menuNode, addsHere[j].entry.siteNode)) continue
         let match = scoreRename(removesHere[i].menuNode, addsHere[j].entry.siteNode)
         const shared = sharedChildren(removesHere[i].menuNode, addsHere[j].entry.siteNode)
         if (shared > 0 && match.confidence !== 'high') {
@@ -1043,7 +1122,11 @@ export function buildMergePlan(
     if (pairs.length < Math.min(removesHere.length, addsHere.length)) {
       const freeR = removesHere.map((_, i) => i).filter(i => !usedR.has(i))
       const freeA = addsHere.map((_, i) => i).filter(i => !usedA.has(i))
-      if (freeR.length === 1 && freeA.length === 1) {
+      if (
+        freeR.length === 1 &&
+        freeA.length === 1 &&
+        !isRejected(removesHere[freeR[0]].menuNode, addsHere[freeA[0]].entry.siteNode)
+      ) {
         pairs.push({
           r: freeR[0],
           a: freeA[0],
@@ -1056,7 +1139,17 @@ export function buildMergePlan(
       }
     }
 
-    for (const p of pairs) pushRename(removesHere[p.r], addsHere[p.a], p.match, false)
+    // Only a real clue connects a pair. A loose name likeness, or being the
+    // last two left under a parent, is offered as a suggestion instead: a
+    // wrong connection points your label at someone else's page, which is
+    // harder to spot than a removal and an addition sitting side by side.
+    for (const p of pairs) {
+      if (p.match.confidence === 'low') {
+        lowPairs.push({ r: removesHere[p.r], a: addsHere[p.a], match: p.match })
+      } else {
+        pushRename(removesHere[p.r], addsHere[p.a], p.match, false)
+      }
+    }
   }
 
   // 3. Shared sub-pages, any parent. A page renamed AND moved keeps its
@@ -1066,6 +1159,7 @@ export function buildMergePlan(
     const candidates: Array<{ r: DiffEntry & { kind: 'removed' }; a: AddTarget; shared: number }> = []
     for (const r of freeRemoves()) {
       for (const a of freeAdds()) {
+        if (isRejected(r.menuNode, a.entry.siteNode)) continue
         const shared = sharedChildren(r.menuNode, a.entry.siteNode)
         if (shared > 0) candidates.push({ r, a, shared })
       }
@@ -1082,6 +1176,22 @@ export function buildMergePlan(
   for (const t of addTargets) {
     if (t.viaHeading || consumedAddIds.has(t.entry.id)) continue
     Object.assign(t, resolveAddParent(t.entry, menuNodeBySiteHref))
+  }
+
+  // Headings whose pages could only be paired as renames.
+  {
+    const renamedSiteOf = new Map(siteByMenuId)
+    const newHref = new Map<string, string>()
+    for (const c of changes) {
+      if (c.kind !== 'url-rename') continue
+      renamedSiteOf.set(c.menuNode.id, c.siteNode)
+      newHref.set(normalizeHrefForMatch(c.menuNode.href), normalizeHrefForMatch(c.newHref))
+    }
+    const paired = pairRenamedHeadings(
+      id => renamedSiteOf.get(id),
+      path => path.map(h => newHref.get(h) ?? h),
+    )
+    for (const h of paired) matchedMenuHeadingIds.add(h.id)
   }
 
   // ── Fallout from URL renames ──────────────────────────────────────────────
@@ -1125,13 +1235,22 @@ export function buildMergePlan(
   }
 
   // ── Rule C: fold descendant adds into their ancestor's subtree add ────────
+  //
+  // Only up to the nearest page the menu already has. A new page under an
+  // existing one belongs under the menu's copy of it, even when that page in
+  // turn sits under something new: the add above leaves the existing page out
+  // of its copy (see below), so absorbing past it would silently drop the page.
+  const inMenuAlready = (s: SitemapNode): boolean =>
+    s.href.trim() !== ''
+      ? menuNodeBySiteHref.has(normalizeHrefForMatch(s.href))
+      : menuHeadingBySiteId.has(s.id)
   const survivingAdds = addTargets.filter(t => !consumedAddIds.has(t.entry.id))
   const survivingAddSiteIds = new Set(survivingAdds.map(t => t.entry.siteNode.id))
   const topLevelAdds: AddTarget[] = []
   for (const t of survivingAdds) {
     let ancestor = siteIndex.get(t.entry.siteNode.id)?.parent ?? null
     let absorbed = false
-    while (ancestor) {
+    while (ancestor && !inMenuAlready(ancestor)) {
       if (survivingAddSiteIds.has(ancestor.id)) {
         absorbed = true
         break
@@ -1213,13 +1332,36 @@ export function buildMergePlan(
     })
   }
 
+  // A new page can arrive with pages the menu already has beneath it — the
+  // index inserted a level above them. Copying the whole site subtree would
+  // link those pages twice (and be refused for it); leaving the add blocked
+  // instead meant the next paste found exactly the same thing again. So the
+  // copy leaves them out, and the moves below put the menu's own copies under
+  // the new page, keeping their labels, children and include state.
+  const withoutMenuPages = (node: SitemapNode): { node: SitemapNode; adopted: number } => {
+    let adopted = 0
+    const walk = (n: SitemapNode): SitemapNode => ({
+      ...n,
+      children: n.children.filter(c => {
+        if (!inMenuAlready(c)) return true
+        adopted += 1
+        return false
+      }).map(walk),
+    })
+    return { node: walk(node), adopted }
+  }
+
   for (const t of ungroupedAdds) {
     const { entry, parentMenuNodeId, parentResolved, dependsOn } = t
-    const descendantCount = descendants(entry.siteNode).length
+    const pruned = withoutMenuPages(entry.siteNode)
+    const descendantCount = descendants(pruned.node).length
     const parentLabel = parentMenuNodeId
       ? menuIndex.get(parentMenuNodeId)?.node.label ?? ''
       : ''
     const extra = descendantCount > 0 ? ` (+${descendantCount})` : ''
+    const adoptedText = pruned.adopted > 0
+      ? ` ${pruned.adopted} ${pruned.adopted === 1 ? 'page' : 'pages'} already in your menu move under it.`
+      : ''
     changes.push({
       id: entry.id,
       kind: 'add-subtree',
@@ -1228,8 +1370,9 @@ export function buildMergePlan(
       detail: parentResolved
         ? parentMenuNodeId
           ? `The site index has this page under "${parentLabel}" and your menu does not.` +
-            (descendantCount > 0 ? ` Its ${descendantCount} sub-pages come with it.` : '')
-          : 'The site index has this page at the top level and your menu does not.'
+            (descendantCount > 0 ? ` Its ${descendantCount} new sub-pages come with it.` : '') +
+            adoptedText
+          : 'The site index has this page at the top level and your menu does not.' + adoptedText
         : 'Its parent page is not in your menu.',
       dependsOn,
       defaultOptionId: ACCEPT.id,
@@ -1238,13 +1381,71 @@ export function buildMergePlan(
       blockedReason: parentResolved
         ? undefined
         : "The page this belongs under isn't in your menu, so there is nowhere to put it.",
-      siteNode: entry.siteNode,
+      siteNode: pruned.node,
       parentMenuNodeId,
       parentLabel,
       descendantCount,
       siteSiblingHrefs: entry.siteSiblingHrefs,
       siteSiblingIndex: entry.siteSiblingIndex,
+      insertIdPrefix: `${insertSalt}-`,
+      adoptedCount: pruned.adopted,
     })
+  }
+
+  // Every page an add creates can be a parent for the moves below: register it
+  // under the id it will have once inserted, depending on that add.
+  for (const c of changes) {
+    if (c.kind !== 'add-subtree' || !c.insertIdPrefix || c.blockedReason) continue
+    const register = (n: SitemapNode): void => {
+      const hit = { menuNodeId: `${c.insertIdPrefix}${n.id}`, dependsOn: c.id }
+      if (n.href.trim() === '') {
+        if (!menuHeadingBySiteId.has(n.id)) menuHeadingBySiteId.set(n.id, hit)
+      } else {
+        const h = normalizeHrefForMatch(n.href)
+        if (h && !menuNodeBySiteHref.has(h)) menuNodeBySiteHref.set(h, hit)
+      }
+      n.children.forEach(register)
+    }
+    register(c.siteNode)
+  }
+  const insertedLabel = new Map<string, string>()
+  for (const c of changes) {
+    if (c.kind !== 'add-subtree' || !c.insertIdPrefix) continue
+    const walk = (n: SitemapNode): void => {
+      insertedLabel.set(`${c.insertIdPrefix}${n.id}`, n.label)
+      n.children.forEach(walk)
+    }
+    walk(c.siteNode)
+  }
+  const menuLabelOf = (id: string): string =>
+    menuIndex.get(id)?.node.label ?? insertedLabel.get(id) ?? ''
+
+  // Where the index puts a page, as a menu parent: the nearest ancestor that is
+  // a heading the menu has, or a linked page the menu has or is about to have
+  // (renamed, promoted, added). The same reading addTargets use, applied late
+  // enough to see every rename and add — diffForests resolved moves against
+  // the menu as it was, which knew none of them.
+  const siteParentInMenu = (
+    siteNode: SitemapNode,
+  ): { menuNodeId: string | null; resolved: boolean; dependsOn: string[] } => {
+    let cur = siteIndex.get(siteNode.id)?.parent ?? null
+    while (cur) {
+      const hit = cur.href.trim() === ''
+        ? menuHeadingBySiteId.get(cur.id)
+        : menuNodeBySiteHref.get(normalizeHrefForMatch(cur.href))
+      if (hit) return { menuNodeId: hit.menuNodeId, resolved: true, dependsOn: hit.dependsOn ? [hit.dependsOn] : [] }
+      if (cur.href.trim() !== '') return { menuNodeId: null, resolved: false, dependsOn: [] }
+      cur = siteIndex.get(cur.id)?.parent ?? null
+    }
+    return { menuNodeId: null, resolved: true, dependsOn: [] }
+  }
+  const siteSlot = (siteNode: SitemapNode): { siteSiblingHrefs: string[]; siteSiblingIndex: number } => {
+    const parent = siteIndex.get(siteNode.id)?.parent ?? null
+    const siblings = parent ? parent.children : siteForest
+    return {
+      siteSiblingHrefs: siblings.map(c => normalizeHrefForMatch(c.href)),
+      siteSiblingIndex: siblings.indexOf(siteNode),
+    }
   }
 
   // ── Moves that survived promotion suppression ─────────────────────────────
@@ -1253,26 +1454,60 @@ export function buildMergePlan(
     if (suppressedMoveIds.has(mv.id)) continue
     // A page paired into a url-rename is handled there; its old node is gone.
     if (consumedRemoveIds.has(`remove:${mv.menuNode.id}`)) continue
+    const siteNode = siteByMenuId.get(mv.menuNode.id)
+    const target = siteNode
+      ? siteParentInMenu(siteNode)
+      : { menuNodeId: mv.toMenuParentId, resolved: mv.toMenuParentResolved, dependsOn: [] }
+    // Already there once renames, promotions and shared headings are read in.
+    if (target.resolved && target.menuNodeId === (menuEffectiveParent(mv.menuNode)?.id ?? null)) {
+      suppressedMoveIds.add(mv.id)
+      suppressed.moveArtifacts += 1
+      continue
+    }
+    if (target.menuNodeId !== null && target.menuNodeId === mv.menuNode.id) continue
+    const label = target.menuNodeId ? menuLabelOf(target.menuNodeId) : ''
     changes.push({
       id: mv.id,
       kind: 'move',
       phase: 'structure',
       title: `Move ${mv.menuNode.label}`,
-      detail: mv.toMenuParentResolved
-        ? mv.toMenuParentLabel
-          ? `The site index puts this under "${mv.toMenuParentLabel}".`
+      detail: target.resolved
+        ? label
+          ? `The site index puts this under "${label}".`
           : 'The site index puts this at the top level.'
         : 'The site index puts this under a page that is not in your menu.',
-      dependsOn: [],
+      dependsOn: target.dependsOn,
       defaultOptionId: ACCEPT.id,
       options: [ACCEPT, SKIP],
       absorbedCount: 1,
-      blockedReason: mv.toMenuParentResolved
+      blockedReason: target.resolved
         ? undefined
         : "The page it would move under isn't in your menu.",
       menuNode: mv.menuNode,
-      toMenuParentId: mv.toMenuParentId,
-      toMenuParentLabel: mv.toMenuParentLabel,
+      toMenuParentId: target.menuNodeId,
+      toMenuParentLabel: label,
+      ...(siteNode ? siteSlot(siteNode) : {}),
+    })
+  }
+
+  // A renamed page the index also relocated, under a parent that only exists
+  // now that the adds are known.
+  for (const c of changes) {
+    if (c.kind !== 'move' || !c.blockedReason) continue
+    const rename = changes.find(
+      (r): r is MergeChange & { kind: 'url-rename' } => r.kind === 'url-rename' && r.menuNode.id === c.menuNode.id,
+    )
+    if (!rename) continue
+    const target = siteParentInMenu(rename.siteNode)
+    if (!target.resolved || target.menuNodeId === null) continue
+    const label = menuLabelOf(target.menuNodeId)
+    Object.assign(c, {
+      blockedReason: undefined,
+      toMenuParentId: target.menuNodeId,
+      toMenuParentLabel: label,
+      detail: `The site index puts the renamed page under "${label}".`,
+      dependsOn: [rename.id, ...target.dependsOn],
+      ...siteSlot(rename.siteNode),
     })
   }
 
@@ -1298,10 +1533,7 @@ export function buildMergePlan(
       // counterpart. Only the heading case is new information; a linked
       // parent that disagrees is diffForests' 'moved', already handled.
       const siteHeading = matchedSiteHeadingAbove(siteNode)
-      let menuEff = menuIndex.get(menuNode.id)?.parent ?? null
-      while (menuEff && menuEff.href.trim() === '' && !matchedMenuHeadingIds.has(menuEff.id)) {
-        menuEff = menuIndex.get(menuEff.id)?.parent ?? null
-      }
+      const menuEff = menuEffectiveParent(menuNode)
       const menuInHeading = menuEff !== null && matchedMenuHeadingIds.has(menuEff.id)
 
       let target: { menuNodeId: string | null; label: string; dependsOn: string[] } | null = null
@@ -1328,7 +1560,9 @@ export function buildMergePlan(
         }
       }
       if (!target || target.menuNodeId === null) continue
-      if (target.menuNodeId === menuNode.id || hasAncestor(menuIndex, menuIndex.get(target.menuNodeId)!.node, menuNode.id)) continue
+      const targetNode = menuIndex.get(target.menuNodeId)?.node
+      if (!targetNode) continue // a page being added: the move above already covers it
+      if (target.menuNodeId === menuNode.id || hasAncestor(menuIndex, targetNode, menuNode.id)) continue
 
       changes.push({
         id: `move:${menuNode.id}`,
@@ -1344,6 +1578,61 @@ export function buildMergePlan(
         toMenuParentId: target.menuNodeId,
         toMenuParentLabel: target.label,
       })
+    }
+  }
+
+  // ── A grouping of yours whose pages all go to one place ───────────────────
+  //
+  // Per-page moves would empty a menu-only heading one page at a time and leave
+  // it behind — breaking the rule that groupings with no counterpart in the
+  // index are yours. When every page in it that the index knows about is going
+  // to the same parent, move the heading instead and the pages travel inside.
+  {
+    const counterpartIds = new Set<string>(siteByMenuId.keys())
+    for (const c of changes) {
+      if (c.kind === 'url-rename' || c.kind === 'promote') counterpartIds.add(c.menuNode.id)
+    }
+    for (const id of matchedMenuHeadingIds) counterpartIds.add(id)
+    const moveOf = new Map<string, MergeChange & { kind: 'move' }>()
+    for (const c of changes) if (c.kind === 'move' && !c.blockedReason) moveOf.set(c.menuNode.id, c)
+    // Innermost first, so a grouping inside a grouping folds into one move.
+    for (const { node: heading } of [...menuIndex.values()].reverse()) {
+      if (heading.href.trim() !== '' || counterpartIds.has(heading.id) || moveOf.has(heading.id)) continue
+      const moves = heading.children.map(c => moveOf.get(c.id)).filter((m): m is MergeChange & { kind: 'move' } => !!m)
+      if (moves.length === 0) continue
+      const to = moves[0].toMenuParentId
+      if (to === null || !moves.every(m => m.toMenuParentId === to)) continue
+      // A page the index places, but that isn't moving, stays where the heading is.
+      if (heading.children.some(c => counterpartIds.has(c.id) && !moveOf.has(c.id))) continue
+      if (to === heading.id || hasAncestor(menuIndex, menuIndex.get(to)?.node ?? heading, heading.id)) continue
+
+      const drop = new Set(moves.map(m => m.id))
+      for (let i = changes.length - 1; i >= 0; i--) if (drop.has(changes[i].id)) changes.splice(i, 1)
+      for (const m of moves) moveOf.delete(m.menuNode.id)
+      const pageCount = moves.reduce((n, m) => n + m.absorbedCount, 0)
+      const first = moves[0]
+      const folded: MergeChange & { kind: 'move' } = {
+        id: `move:${heading.id}`,
+        kind: 'move',
+        phase: 'structure',
+        title: `Move ${heading.label}`,
+        detail:
+          `"${heading.label}" is a heading of yours with no counterpart here in the site index, but the ` +
+          `${pageCount === 1 ? 'page' : `${pageCount} pages`} in it that the index knows about ` +
+          `${pageCount === 1 ? 'is' : 'are all'} under "${first.toMenuParentLabel}" there, ` +
+          `so the heading moves with ${pageCount === 1 ? 'it' : 'them'}.`,
+        dependsOn: [...new Set(moves.flatMap(m => m.dependsOn))],
+        defaultOptionId: ACCEPT.id,
+        options: [ACCEPT, SKIP],
+        absorbedCount: pageCount,
+        menuNode: heading,
+        toMenuParentId: to,
+        toMenuParentLabel: first.toMenuParentLabel,
+        siteSiblingHrefs: first.siteSiblingHrefs,
+        siteSiblingIndex: first.siteSiblingIndex,
+      }
+      changes.push(folded)
+      moveOf.set(heading.id, folded)
     }
   }
 
@@ -1369,6 +1658,13 @@ export function buildMergePlan(
   // top level and another under the menu's "Audiences" heading.
   const siteNodeByMenuId = new Map<string, SitemapNode>()
   for (const pair of diff.matched) siteNodeByMenuId.set(pair.menuNode.id, pair.siteNode)
+  // Renamed and promoted pages hold a position too. Leaving them out let a
+  // renamed page keep its old slot and turned up as a reorder on the next paste.
+  for (const c of changes) {
+    if ((c.kind === 'url-rename' || c.kind === 'promote') && !siteNodeByMenuId.has(c.menuNode.id)) {
+      siteNodeByMenuId.set(c.menuNode.id, c.siteNode)
+    }
+  }
   const reparentedMenuIds = new Set(
     changes.filter(c => c.kind === 'move').map(c => (c.kind === 'move' ? c.menuNode.id : '')),
   )
@@ -1459,10 +1755,18 @@ export function buildMergePlan(
   // A truncated paste or a mis-picked compare scope both look exactly like
   // "these pages are gone". Deleting curated work on that evidence is not a
   // default worth having; accepting is one click away.
+  // Pages the plan moves out of a removed page leave before it goes (applyPlan
+  // runs removals last), so they don't count as going with it.
+  const movingOut = new Set<string>()
+  for (const c of changes) if (c.kind === 'move') movingOut.add(c.menuNode.id)
+  const goesWith = (node: SitemapNode): number =>
+    node.children.reduce((n, c) => (movingOut.has(c.id) ? n : n + 1 + goesWith(c)), 0)
   for (const rm of removeEntries) {
     if (rm.kind !== 'removed') continue
     if (consumedRemoveIds.has(rm.id)) continue
     const childCount = descendants(rm.menuNode).length
+    const dropped = goesWith(rm.menuNode)
+    const leaving = childCount - dropped
     changes.push({
       id: rm.id,
       kind: 'remove',
@@ -1470,7 +1774,10 @@ export function buildMergePlan(
       title: `Remove ${rm.menuNode.label}`,
       detail:
         `${rm.menuNode.href} is not in the site index.` +
-        (childCount > 0 ? ` Removing it would also drop its ${childCount} sub-pages.` : ''),
+        (dropped > 0 ? ` Removing it would also drop ${dropped} sub-page${dropped === 1 ? '' : 's'}.` : '') +
+        (leaving > 0
+          ? ` ${leaving} page${leaving === 1 ? '' : 's'} under it ${leaving === 1 ? 'moves' : 'move'} elsewhere first.`
+          : ''),
       dependsOn: [],
       defaultOptionId: SKIP.id,
       options: [SKIP, ACCEPT],
@@ -1532,7 +1839,16 @@ export function buildMergePlan(
     })
   }
 
-  return { changes: orderChanges(changes, menuIndex), suppressed }
+  // Suggestions whose two sides are both still a plain removal and addition.
+  const changeIds = new Set(changes.map(c => c.id))
+  const suggestedPairs: SuggestedPair[] = []
+  for (const { r, a, match } of lowPairs) {
+    if (consumedRemoveIds.has(r.id) || consumedAddIds.has(a.entry.id)) continue
+    if (!changeIds.has(r.id) || !changeIds.has(a.entry.id)) continue
+    suggestedPairs.push({ removeId: r.id, addId: a.entry.id, menuNode: r.menuNode, siteNode: a.entry.siteNode, match })
+  }
+
+  return { changes: orderChanges(changes, menuIndex), suppressed, suggestedPairs }
 }
 
 // Where an added page wants to live, following any promotion or url-rename that
@@ -1770,7 +2086,15 @@ export function applyPlan(
   // minus whatever an accepted change deliberately deletes.
   const mustSurvive = collectIds(visibleForest(forest, rootId))
 
-  for (const change of plan.changes) {
+  // Removals go last. Nothing depends on one, and a page the index moved out
+  // of a removed page has to have left before its old parent is deleted —
+  // otherwise accepting the removal takes the page with it, and the next paste
+  // has to add it all back.
+  const ordered = [
+    ...plan.changes.filter(c => c.kind !== 'remove'),
+    ...plan.changes.filter(c => c.kind === 'remove'),
+  ]
+  for (const change of ordered) {
     if (change.blockedReason) {
       blocked.push({ id: change.id, reason: change.blockedReason })
       continue
@@ -1784,6 +2108,13 @@ export function applyPlan(
     const unmet = change.dependsOn.filter(d => !appliedIds.has(d))
     if (unmet.length > 0) {
       blocked.push({ id: change.id, reason: 'A change it depends on was not applied.' })
+      continue
+    }
+
+    // Already gone with a removed ancestor: that is what was asked for.
+    if (change.kind === 'remove' && !findNode(current, change.menuNode.id) && findNode(forest, change.menuNode.id)) {
+      applied.push(change.id)
+      appliedIds.add(change.id)
       continue
     }
 
@@ -1843,23 +2174,6 @@ function applyOne(
 
     case 'url-rename': {
       if (!findNode(forest, change.menuNode.id)) return 'The page is no longer in the menu.'
-      if (chosen === SPLIT.id) {
-        // Genuinely unrelated after all: drop the old page and insert the new
-        // subtree in its place.
-        const parentId = resolveInsertParent(forest, change.parentMenuNodeId, rootId)
-        if (parentId === undefined) return 'There is nowhere to put the new page.'
-        mustSurvive.delete(change.menuNode.id)
-        for (const d of descendants(change.menuNode)) mustSurvive.delete(d.id)
-        const withoutOld = removeNode(forest, change.menuNode.id)
-        const cloned = rebaseSubtree(cloneSiteSubtree(change.siteNode), menuSiteUrl)
-        return insertAtSitePosition(
-          withoutOld,
-          parentId,
-          cloned,
-          change.siteSiblingHrefs,
-          change.siteSiblingIndex,
-        )
-      }
       // Take the site node's own classification rather than assuming internal.
       // rebaseHref strips the host when the menu uses root-relative hrefs,
       // which is right for an internal page and breaks an off-site one — the
@@ -1874,7 +2188,12 @@ function applyOne(
     case 'add-subtree': {
       const parentId = resolveInsertParent(forest, change.parentMenuNodeId, rootId)
       if (parentId === undefined) return 'There is nowhere to put this page.'
-      const cloned = rebaseSubtree(cloneSiteSubtree(change.siteNode), menuSiteUrl)
+      const prefix = change.insertIdPrefix
+      const copy = prefix ? cloneWithIds(change.siteNode, prefix) : cloneSiteSubtree(change.siteNode)
+      if (prefix && descendants(copy).concat(copy).some(n => findNode(forest, n.id))) {
+        return 'Its pages would clash with ones already in the menu.'
+      }
+      const cloned = rebaseSubtree(copy, menuSiteUrl)
       return insertAtSitePosition(
         forest,
         parentId,
@@ -1892,7 +2211,10 @@ function applyOne(
       }
       const parentId = resolveInsertParent(forest, change.toMenuParentId, rootId)
       if (parentId === undefined) return 'The page it would move under is no longer in the menu.'
-      return addChild(removeNode(forest, change.menuNode.id), parentId, node)
+      const without = removeNode(forest, change.menuNode.id)
+      return change.siteSiblingHrefs && change.siteSiblingIndex !== undefined && change.siteSiblingIndex >= 0
+        ? insertAtSitePosition(without, parentId, node, change.siteSiblingHrefs, change.siteSiblingIndex)
+        : addChild(without, parentId, node)
     }
 
     case 'reorder': {
@@ -1916,6 +2238,19 @@ function applyOne(
       if (!findNode(forest, change.menuNode.id)) return 'The page is no longer in the menu.'
       return renameNode(forest, change.menuNode.id, change.siteLabel)
     }
+  }
+}
+
+// A site subtree copied with the ids the plan promised its moves.
+function cloneWithIds(node: SitemapNode, prefix: string): SitemapNode {
+  return {
+    id: `${prefix}${node.id}`,
+    href: node.href,
+    defaultLabel: node.defaultLabel,
+    label: node.label,
+    included: node.included,
+    external: node.external,
+    children: node.children.map(c => cloneWithIds(c, prefix)),
   }
 }
 
@@ -1988,24 +2323,54 @@ export interface PairingPool {
   // Site pages the menu does not have. Disabled headings are left out: an
   // href-less node has no address to rename to.
   added: Array<MergeChange & { kind: 'add-subtree' }>
-  // Renames the user made by hand, so they can be undone.
-  manual: Array<MergeChange & { kind: 'url-rename' }>
+  // Every connected pair — found automatically or made by hand — so any of
+  // them can be confirmed or undone.
+  paired: Array<MergeChange & { kind: 'url-rename' }>
+  // Weak guesses, offered but not connected.
+  suggested: SuggestedPair[]
 }
 
 export function pairingPool(plan: MergePlan): PairingPool {
-  const pool: PairingPool = { missing: [], added: [], manual: [] }
+  const pool: PairingPool = { missing: [], added: [], paired: [], suggested: plan.suggestedPairs }
   for (const c of plan.changes) {
     if (c.kind === 'remove') pool.missing.push(c)
     else if (c.kind === 'add-subtree' && c.siteNode.href.trim() !== '') pool.added.push(c)
-    else if (c.kind === 'url-rename' && c.manual) pool.manual.push(c)
+    else if (c.kind === 'url-rename') pool.paired.push(c)
   }
   return pool
 }
 
-// True when the review has something to match up: at least one page on each
-// side, or a manual pair to show.
+// The key a pair is confirmed or rejected under. Site side by normalized href,
+// which survives a re-parse of the same index; node ids do not.
+export function pairKey(menuNodeId: string, siteHref: string): string {
+  return `${menuNodeId}|${normalizeHrefForMatch(siteHref)}`
+}
+
+// A connected pair whose two sides carry the same name: the page only changed
+// address. Listed apart from real guesses because there is little to check.
+export function isSameNamePair(c: MergeChange & { kind: 'url-rename' }): boolean {
+  return !c.manual && c.menuNode.label.trim().toLowerCase() === c.siteLabel.trim().toLowerCase()
+}
+
+// True when there is a pair worth a human look: a guess (not just a same-name
+// page at a new address), a pair of yours, a suggestion, or pages left on both
+// sides. The review opens on Match up only then.
+export function needsMatchUp(pool: PairingPool): boolean {
+  return (
+    pool.paired.some(r => !isSameNamePair(r)) ||
+    pool.suggested.length > 0 ||
+    (pool.missing.length > 0 && pool.added.length > 0)
+  )
+}
+
+// True when the review has anything to match up: a pair to check, a
+// suggestion to decide, or at least one page on each side.
 export function hasPairingWork(pool: PairingPool): boolean {
-  return (pool.missing.length > 0 && pool.added.length > 0) || pool.manual.length > 0
+  return (
+    pool.paired.length > 0 ||
+    pool.suggested.length > 0 ||
+    (pool.missing.length > 0 && pool.added.length > 0)
+  )
 }
 
 // Candidates for "same page as…", best guess first. Unlike Rule B this ranks

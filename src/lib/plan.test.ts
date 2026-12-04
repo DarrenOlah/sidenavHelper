@@ -239,25 +239,31 @@ describe('buildMergePlan — URL renames', () => {
     expect(findNode(result.forest, 'old')!.label).toBe('Middle East')
   })
 
-  it('splits back into a removal and an addition on request', () => {
+  it('offers no "not the same page" option — that is Unpair, in the review', () => {
     const menu = [n('p', '/f/', 'F', [n('old', '/f/mideast/', 'Mideast')])]
     const site = [n('sp', '/f/', 'F', [n('new', '/f/middle-east/', 'Middle East')])]
-    const plan = buildMergePlan(menu, site)
-    const rename = byKind(plan.changes, 'url-rename')[0]
-    const result = applyPlan(menu, plan, { [rename.id]: 'split' })
-    expect(findNode(result.forest, 'old')).toBeNull()
-    const parent = findNode(result.forest, 'p')!
-    expect(parent.children).toHaveLength(1)
-    expect(parent.children[0].label).toBe('Middle East')
+    const rename = byKind(buildMergePlan(menu, site).changes, 'url-rename')[0]
+    expect(rename.options.map(o => o.id)).toEqual(['keep-label', 'take-label', 'skip'])
   })
 
-  it('pairs the only leftover removal and addition even without a textual clue', () => {
+  it('suggests, but does not connect, the only leftover removal and addition', () => {
     const menu = [n('p', '/f/', 'F', [n('old', '/f/xyzzy/', 'Xyzzy')])]
     const site = [n('sp', '/f/', 'F', [n('new', '/f/quux/', 'Quux')])]
     const plan = buildMergePlan(menu, site)
-    const renames = byKind(plan.changes, 'url-rename')
-    expect(renames).toHaveLength(1)
-    expect(renames[0].kind === 'url-rename' && renames[0].confidence).toBe('low')
+    expect(byKind(plan.changes, 'url-rename')).toHaveLength(0)
+    expect(kinds(plan.changes).sort()).toEqual(['add-subtree', 'remove'])
+    expect(plan.suggestedPairs).toHaveLength(1)
+    expect(plan.suggestedPairs[0].menuNode.id).toBe('old')
+    expect(plan.suggestedPairs[0].siteNode.id).toBe('new')
+    expect(plan.suggestedPairs[0].match.confidence).toBe('low')
+  })
+
+  it('connects it once the user pairs the suggestion', () => {
+    const menu = [n('p', '/f/', 'F', [n('old', '/f/xyzzy/', 'Xyzzy')])]
+    const site = [n('sp', '/f/', 'F', [n('new', '/f/quux/', 'Quux')])]
+    const plan = buildMergePlan(menu, site, { manualPairs: [{ menuNodeId: 'old', siteHref: '/f/quux' }] })
+    expect(plan.changes.map(c => c.id)).toEqual(['rename-url:old'])
+    expect(plan.suggestedPairs).toEqual([])
   })
 
   it('does NOT pair across different parents', () => {
@@ -373,7 +379,7 @@ describe('buildMergePlan — a matched page at a new address', () => {
     // "keep my label" vs "take theirs" is a distinction without a difference
     // when the labels match, so it is not offered.
     expect(r.defaultOptionId).toBe('accept')
-    expect(r.options.map(o => o.id)).toEqual(['accept', 'split', 'skip'])
+    expect(r.options.map(o => o.id)).toEqual(['accept', 'skip'])
     expect(r.title).toBe('Parameters has a new address')
   })
 
@@ -400,17 +406,13 @@ describe('buildMergePlan — a matched page at a new address', () => {
     expect(findNode(result.forest, 'srad')!.children.map(c => c.id)).toEqual(['rc', 'param'])
   })
 
-  it('splits into a removal plus an addition in the same slot on request', () => {
+  it('becomes a removal plus an addition once unpaired', () => {
     const menu = parametersMenu()
-    const plan = buildMergePlan(menu, parametersSite())
-    const r = byKind(plan.changes, 'url-rename')[0]
-    const result = applyPlan(menu, plan, { [r.id]: 'split' })
-    expect(findNode(result.forest, 'param')).toBeNull()
-    const kids = findNode(result.forest, 'srad')!.children
-    expect(kids).toHaveLength(2)
-    expect(kids[1].label).toBe('Parameters')
-    expect(kids[1].href).toBe('/csl/srad/parameters/')
-    expect(kids[1].id).not.toBe('param')
+    const plan = buildMergePlan(menu, parametersSite(), {
+      rejectedPairs: [{ menuNodeId: 'param', siteHref: '/csl/srad/parameters' }],
+    })
+    expect(byKind(plan.changes, 'url-rename')).toHaveLength(0)
+    expect(kinds(plan.changes).sort()).toEqual(['add-subtree', 'remove'])
   })
 
   it('emits nothing when the hrefs already agree', () => {
@@ -987,6 +989,7 @@ describe('applyPlan — no orphans', () => {
         },
       ],
       suppressed: { moveArtifacts: 0, duplicateLinks: 0, absorbedAdds: 0, autoHomeRelabels: 0 },
+      suggestedPairs: [],
     }
     const result = applyPlan(menu, plan, defaultDecisions(plan), { rootId: 'root' })
     expect(result.blocked).toHaveLength(1)
@@ -1105,15 +1108,10 @@ describe('golden: a customized menu vs a fresh site index', () => {
       byKind(plan.changes, 'url-rename').map(c => [c.kind === 'url-rename' ? c.menuNode.label : '', c]),
     )
     // Same name on both sides — "keep mine" and "take theirs" are the same act.
-    expect(byLabel.get('Parameters')!.options.map(o => o.id)).toEqual(['accept', 'split', 'skip'])
+    expect(byLabel.get('Parameters')!.options.map(o => o.id)).toEqual(['accept', 'skip'])
     expect(byLabel.get('Parameters')!.title).toBe('Parameters has a new address')
     // Genuinely renamed, so the choice is real and defaults to the menu's name.
-    expect(byLabel.get('Mideast')!.options.map(o => o.id)).toEqual([
-      'keep-label',
-      'take-label',
-      'split',
-      'skip',
-    ])
+    expect(byLabel.get('Mideast')!.options.map(o => o.id)).toEqual(['keep-label', 'take-label', 'skip'])
     expect(byLabel.get('Mideast')!.defaultOptionId).toBe('keep-label')
   })
 
@@ -1151,24 +1149,23 @@ describe('golden: a customized menu vs a fresh site index', () => {
       forest[0].children.find(c => c.label === 'Library')!.children.map(c => c.label)
 
     // Everything else in the plan accepted, the reorder left at its default.
-    // Your order stands, and the new branch anchors inside it — the index has
-    // Special Collections after Archives, so that is where it goes.
+    // Your order stands, and what arrives anchors inside it — the index has
+    // Polar, then Special Collections, after Archives, so that is where they go.
     const kept = libraryLabels(applyPlan(menuForest, plan, defaultDecisions(plan), { rootId }).forest)
-    expect(kept).toEqual(['Archives', 'Special Collections', 'Journals', 'Polar'])
+    expect(kept).toEqual(['Archives', 'Polar', 'Special Collections', 'Journals'])
 
     const r = plan.changes.find(c => c.kind === 'reorder')!
     const result = applyPlan(menuForest, plan, { ...defaultDecisions(plan), [r.id]: 'take-order' }, {
       rootId,
     })
     expect(result.blocked).toHaveLength(0)
-    // The index's order for everything the merge can place: Periodicals first,
-    // then Archives, with the new branch after them both. Polar is the known
-    // exception — it arrives by a move, and move appends rather than placing.
+    // The index's order exactly. A page arriving by a move is placed the way
+    // an added page is, so nothing is left for a second paste to reorder.
     expect(libraryLabels(result.forest)).toEqual([
       'Journals',
       'Archives',
-      'Special Collections',
       'Polar',
+      'Special Collections',
     ])
   })
 
@@ -1629,7 +1626,7 @@ describe('buildMergePlan — sub-pages as rename evidence', () => {
   it('resolves a new child of a renamed page under that page', () => {
     const menu = [n('p', '/p/', 'P', [n('old', '/p/old-name/', 'Old Name')])]
     const site = [
-      n('sp', '/p/', 'P', [n('new', '/p/new-name/', 'New Name', [n('kid', '/p/new-name/kid/', 'Kid')])]),
+      n('sp', '/p/', 'P', [n('new', '/p/old-name-v2/', 'Old Name V2', [n('kid', '/p/old-name-v2/kid/', 'Kid')])]),
     ]
     const plan = buildMergePlan(menu, site)
     const add = byKind(plan.changes, 'add-subtree')[0]
@@ -1686,10 +1683,10 @@ describe('buildMergePlan — manual pairs', () => {
     })
     const rename = plan.changes.find(c => c.id === 'rename-url:old')!
     expect(rename.kind === 'url-rename' && rename.siteNode.id).toBe('sf')
-    // The leftover one-and-one under A is still paired automatically.
-    const other = plan.changes.find(c => c.id === 'rename-url:old2')!
-    expect(other.kind === 'url-rename' && other.siteNode.id).toBe('sq')
-    expect(other.kind === 'url-rename' && other.manual).toBe(false)
+    // The leftover one-and-one under A is offered, not connected: nothing
+    // about "Plugh" and "Quux" says they are the same page.
+    expect(plan.changes.find(c => c.id === 'rename-url:old2')).toBeUndefined()
+    expect(plan.suggestedPairs.map(p => `${p.menuNode.id}>${p.siteNode.id}`)).toEqual(['old2>sq'])
   })
 
   it('ignores a pair whose pages are no longer in the plan', () => {
@@ -1698,5 +1695,267 @@ describe('buildMergePlan — manual pairs', () => {
       manualPairs: [{ menuNodeId: 'gone', siteHref: '/r/b/totally-different' }],
     })
     expect(byKind(plan.changes, 'url-rename')).toHaveLength(0)
+  })
+})
+
+describe('buildMergePlan — rejected pairs', () => {
+  it('splits a same-name pair the user said is two different pages', () => {
+    const menu = [n('r', '/r/', 'R', [n('a', '/r/a/', 'A', [n('x', '/r/a/contact/', 'Contact')])])]
+    const site = [n('sr', '/r/', 'R', [n('sa', '/r/a/', 'A', [n('sx', '/r/a/contact-us/', 'Contact')])])]
+    const auto = buildMergePlan(menu, site, { rootId: 'r' })
+    expect(auto.changes.map(c => c.id)).toEqual(['rename-url:x'])
+
+    const plan = buildMergePlan(menu, site, {
+      rootId: 'r',
+      rejectedPairs: [{ menuNodeId: 'x', siteHref: '/r/a/contact-us' }],
+    })
+    expect(kinds(plan.changes).sort()).toEqual(['add-subtree', 'remove'])
+    expect(plan.suggestedPairs).toEqual([])
+  })
+
+  it('stops a name match from pairing, and stops suggesting it', () => {
+    const menu = [n('p', '/f/', 'F', [n('old', '/f/mideast/', 'Mideast')])]
+    const site = [n('sp', '/f/', 'F', [n('new', '/f/middle-east/', 'Middle East')])]
+    expect(byKind(buildMergePlan(menu, site).changes, 'url-rename')).toHaveLength(1)
+    const plan = buildMergePlan(menu, site, {
+      rejectedPairs: [{ menuNodeId: 'old', siteHref: '/f/middle-east' }],
+    })
+    expect(byKind(plan.changes, 'url-rename')).toHaveLength(0)
+    expect(plan.suggestedPairs).toEqual([])
+  })
+
+  it('still lets the user pair it by hand', () => {
+    const menu = [n('p', '/f/', 'F', [n('old', '/f/mideast/', 'Mideast')])]
+    const site = [n('sp', '/f/', 'F', [n('new', '/f/middle-east/', 'Middle East')])]
+    const pair = { menuNodeId: 'old', siteHref: '/f/middle-east' }
+    const plan = buildMergePlan(menu, site, { rejectedPairs: [pair], manualPairs: [pair] })
+    expect(plan.changes.map(c => c.id)).toEqual(['rename-url:old'])
+  })
+})
+
+// ── One paste is enough ─────────────────────────────────────────────────────
+//
+// Each case here once needed the site index pasted a second time before the
+// menu caught up: the first pass left changes blocked, applied them against
+// the wrong parent, or missed them. The check is the same throughout — accept
+// everything, apply, plan again, and nothing structural is left.
+
+function takeAll(plan: ReturnType<typeof buildMergePlan>): Decisions {
+  const d: Decisions = {}
+  for (const c of plan.changes) {
+    const pick =
+      ['take', 'take-order', 'accept'].map(id => c.options.find(o => o.id === id)).find(Boolean) ??
+      c.options.find(o => !o.isSkip) ??
+      c.options[0]
+    d[c.id] = pick.id
+  }
+  return d
+}
+function onePass(menu: SitemapNode[], site: SitemapNode[], rootId = 'm-root') {
+  const plan = buildMergePlan(menu, site, { rootId })
+  const result = applyPlan(menu, plan, takeAll(plan), { rootId })
+  const again = buildMergePlan(result.forest, site, { rootId })
+  return { plan, result, again: again.changes.filter(c => c.kind !== 'relabel') }
+}
+function childLabels(forest: SitemapNode[], label: string): string[] {
+  const find = (ns: SitemapNode[]): SitemapNode | undefined => {
+    for (const x of ns) {
+      if (x.label === label) return x
+      const r = find(x.children)
+      if (r) return r
+    }
+  }
+  return find(forest)?.children.map(c => c.label) ?? []
+}
+
+describe('one paste is enough', () => {
+  it('inserts a new page above pages the menu already has, and moves them under it', () => {
+    const menu = [
+      n('m-root', '/r/', 'R', [
+        n('m-k', '/r/kilo/', 'Kilo', [
+          n('m-b', '/r/kilo/bravo/', 'Bravo'),
+          n('m-i', '/r/kilo/india/', 'India', [n('m-g', '/r/kilo/india/golf/', 'Golf')]),
+        ]),
+      ]),
+    ]
+    const site = [
+      n('s-root', '/r/', 'R', [
+        n('s-k', '/r/kilo/', 'Kilo', [
+          n('s-m', '/r/kilo/mike/', 'Mike', [
+            n('s-b', '/r/kilo/mike/bravo/', 'Bravo'),
+            n('s-i', '/r/kilo/mike/india/', 'India', [n('s-g', '/r/kilo/mike/india/golf/', 'Golf')]),
+            n('s-n', '/r/kilo/mike/new/', 'New'),
+          ]),
+        ]),
+      ]),
+    ]
+    const { plan, result, again } = onePass(menu, site)
+    const add = plan.changes.find(c => c.kind === 'add-subtree')!
+    expect(add.kind === 'add-subtree' && add.descendantCount).toBe(1) // only "New" is copied
+    expect(add.kind === 'add-subtree' && add.adoptedCount).toBe(2)
+    expect(add.blockedReason).toBeUndefined()
+    const moves = byKind(plan.changes, 'move')
+    expect(moves.map(m => m.kind === 'move' && m.menuNode.label).sort()).toEqual(['Bravo', 'India'])
+    expect(moves.every(m => m.dependsOn.includes(add.id) && !m.blockedReason)).toBe(true)
+
+    expect(result.blocked).toEqual([])
+    expect(childLabels(result.forest, 'Kilo')).toEqual(['Mike'])
+    expect(childLabels(result.forest, 'Mike')).toEqual(['Bravo', 'India', 'New'])
+    expect(childLabels(result.forest, 'India')).toEqual(['Golf'])
+    expect(findDuplicateLinks(result.forest)).toEqual([])
+    expect(again).toEqual([])
+  })
+
+  it('moves a grouping of yours whole when every page in it goes to one place', () => {
+    const menu = [
+      n('m-root', '/r/', 'R', [
+        n('m-k', '/r/kilo/', 'Kilo', [
+          cat('m-l', 'My Group', [
+            n('m-b', '/r/kilo/bravo/', 'Bravo'),
+            n('m-i', '/r/kilo/india/', 'India'),
+          ]),
+        ]),
+      ]),
+    ]
+    const site = [
+      n('s-root', '/r/', 'R', [
+        n('s-k', '/r/kilo/', 'Kilo', [
+          n('s-m', '/r/kilo/mike/', 'Mike', [
+            n('s-b', '/r/kilo/mike/bravo/', 'Bravo'),
+            n('s-i', '/r/kilo/mike/india/', 'India'),
+          ]),
+        ]),
+      ]),
+    ]
+    const { plan, result, again } = onePass(menu, site)
+    const moves = byKind(plan.changes, 'move')
+    expect(moves.map(m => m.kind === 'move' && m.menuNode.label)).toEqual(['My Group'])
+    expect(childLabels(result.forest, 'Mike')).toEqual(['My Group'])
+    expect(childLabels(result.forest, 'My Group')).toEqual(['Bravo', 'India'])
+    expect(again).toEqual([])
+  })
+
+  it('promotes the heading the new page is, not a heading nested inside it', () => {
+    const menu = [
+      n('m-root', '/r/', 'R', [
+        cat('m-a', 'Alpha', [
+          n('m-u', '/r/alpha/uniform/', 'Uniform'),
+          cat('m-z', 'Zulu', [
+            n('m-w', '/r/alpha/zulu/whiskey/', 'Whiskey'),
+            n('m-x', '/r/alpha/zulu/xray/', 'Xray'),
+          ]),
+        ]),
+      ]),
+    ]
+    const site = [
+      n('s-root', '/r/', 'R', [
+        n('s-a', '/r/alpha/', 'Alpha', [
+          n('s-u', '/r/alpha/uniform/', 'Uniform'),
+          cat('s-z', 'Zulu', [
+            n('s-w', '/r/alpha/zulu/whiskey/', 'Whiskey'),
+            n('s-x', '/r/alpha/zulu/xray/', 'Xray'),
+          ]),
+        ]),
+      ]),
+    ]
+    const { plan, result, again } = onePass(menu, site)
+    expect(plan.changes.map(c => c.id)).toEqual(['promote:m-a'])
+    expect(childLabels(result.forest, 'Zulu')).toEqual(['Whiskey', 'Xray'])
+    expect(again).toEqual([])
+  })
+
+  it('moves a page into a disabled heading both trees have', () => {
+    const menu = [
+      n('m-root', '/r/', 'R', [
+        cat('m-a', 'Archive', []),
+        n('m-p', '/r/papa/', 'Papa', [
+          n('m-f', '/r/papa/foxtrot/', 'Foxtrot', [n('m-c', '/r/papa/foxtrot/charlie/', 'Charlie')]),
+        ]),
+      ]),
+    ]
+    const site = [
+      n('s-root', '/r/', 'R', [
+        cat('s-a', 'Archive', [
+          n('s-f', '/r/archive/foxtrot/', 'Foxtrot', [n('s-c', '/r/archive/foxtrot/charlie/', 'Charlie')]),
+        ]),
+        n('s-p', '/r/papa/', 'Papa'),
+      ]),
+    ]
+    const { result, again } = onePass(menu, site)
+    expect(childLabels(result.forest, 'Archive')).toEqual(['Foxtrot'])
+    expect(childLabels(result.forest, 'Papa')).toEqual([])
+    expect(again).toEqual([])
+  })
+
+  it('reads a page that was disabled and renamed at once as a demote, not a removal', () => {
+    const menu = [
+      n('m-root', '/r/', 'R', [
+        n('m-k', '/r/kilo/', 'Kilo', [
+          n('m-a', '/r/kilo/alpha/', 'Alpha'),
+          n('m-b', '/r/kilo/bravo/', 'Bravo'),
+        ]),
+      ]),
+    ]
+    const site = [
+      n('s-root', '/r/', 'R', [
+        cat('s-k', 'Kilo Office', [
+          n('s-a', '/r/kilo/alpha/', 'Alpha'),
+          n('s-b', '/r/kilo/bravo/', 'Bravo'),
+        ]),
+      ]),
+    ]
+    const plan = buildMergePlan(menu, site, { rootId: 'm-root' })
+    expect(plan.changes.map(c => c.id).sort()).toEqual(['demote:m-k', 'relabel-heading:m-k'])
+    const relabel = plan.changes.find(c => c.id === 'relabel-heading:m-k')!
+    expect(relabel.defaultOptionId).toBe('keep')
+  })
+
+  it('applies removals last, so a page moving out of a removed page survives', () => {
+    const menu = [
+      n('m-root', '/r/', 'R', [
+        n('m-a', '/r/alpha/', 'Alpha'),
+        n('m-s', '/r/sierra/', 'Sierra', [n('m-j', '/r/sierra/juliet/', 'Juliet')]),
+      ]),
+    ]
+    const site = [
+      n('s-root', '/r/', 'R', [
+        n('s-a', '/r/alpha/', 'Alpha', [n('s-j', '/r/alpha/juliet/', 'Juliet')]),
+      ]),
+    ]
+    const { plan, result, again } = onePass(menu, site)
+    // Plan order is unchanged: the review still reads top to bottom.
+    expect(plan.changes.findIndex(c => c.kind === 'remove')).toBeLessThan(
+      plan.changes.findIndex(c => c.kind === 'move'),
+    )
+    expect(result.blocked).toEqual([])
+    expect(childLabels(result.forest, 'Alpha')).toEqual(['Juliet'])
+    expect(childLabels(result.forest, 'R')).toEqual(['Alpha'])
+    expect(again).toEqual([])
+  })
+
+  it('counts a renamed page as a sibling when checking order', () => {
+    const menu = [
+      n('m-root', '/r/', 'R', [
+        n('m-k', '/r/kilo/', 'Kilo', [
+          n('m-a', '/r/kilo/alpha/', 'Alpha'),
+          n('m-b', '/r/kilo/bravo/', 'Bravo'),
+          n('m-e', '/r/kilo/echo/', 'Echo'),
+        ]),
+      ]),
+    ]
+    const site = [
+      n('s-root', '/r/', 'R', [
+        n('s-k', '/r/kilo/', 'Kilo', [
+          n('s-a', '/r/kilo/alpha/', 'Alpha'),
+          n('s-e', '/r/kilo/echo/', 'Echo'),
+          n('s-b', '/r/kilo/bravo-center/', 'Bravo Center'),
+        ]),
+      ]),
+    ]
+    const { plan, result, again } = onePass(menu, site)
+    expect(plan.changes.find(c => c.kind === 'url-rename')?.menuNode).toMatchObject({ id: 'm-b' })
+    expect(byKind(plan.changes, 'reorder')).toHaveLength(1)
+    expect(childLabels(result.forest, 'Kilo')).toEqual(['Alpha', 'Echo', 'Bravo'])
+    expect(again).toEqual([])
   })
 })

@@ -97,6 +97,7 @@ import {
 import {
   buildMergePlan,
   defaultDecisions,
+  pairKey,
   type Decisions,
   type ManualPair,
 } from './lib/plan'
@@ -175,6 +176,12 @@ interface State {
   // new one"). An input to buildMergePlan, not a decision: a pair changes which
   // changes exist at all. Cleared whenever decisions are.
   manualPairs: ManualPair[]
+  // Automatic pairs the user undid ("not the same page"). Also an input to
+  // buildMergePlan, so they stay undone. Cleared whenever decisions are.
+  rejectedPairs: ManualPair[]
+  // Automatic pairs the user looked at and confirmed, by pairKey(). A review
+  // mark only — the plan doesn't read it. Cleared whenever decisions are.
+  confirmedPairs: string[]
   // Manual override for the compare scope (which site-index branch the menu is
   // diffed against). null = use the autodetected scope; '' = explicit whole
   // site index; any other value = an explicit branch prefix. Resets to null on
@@ -213,6 +220,8 @@ const INITIAL_STATE: State = {
   detectedSiteIndexUrls: [],
   decisions: {},
   manualPairs: [],
+  rejectedPairs: [],
+  confirmedPairs: [],
   manualScope: null,
   undoForest: null,
 }
@@ -277,7 +286,8 @@ export default function App() {
   const pasteRef = useRef<HTMLDivElement | null>(null)
   const sitePasteRef = useRef<HTMLDivElement | null>(null)
 
-  const { forest, rootId, headerText, rootMode, hrefMode, includeCss, includeJs, accentColor, detectedAccentColor, pageCount, maxDepth, parseError, previewCurrentPath, addedIds, siteUrl, detectedSiteUrl, detectedSiteUrls, isMenuPaste, siteIndexForest, siteIndexParseError, siteIndexUrl, detectedSiteIndexUrl, detectedSiteIndexUrls, decisions, manualPairs, manualScope, undoForest } = state
+  const { forest, rootId, headerText, rootMode, hrefMode, includeCss, includeJs, accentColor, detectedAccentColor, pageCount, maxDepth, parseError, previewCurrentPath, addedIds, siteUrl, detectedSiteUrl, detectedSiteUrls, isMenuPaste, siteIndexForest, siteIndexParseError, siteIndexUrl, detectedSiteIndexUrl, detectedSiteIndexUrls, decisions, manualPairs, rejectedPairs, confirmedPairs, manualScope, undoForest } = state
+  const confirmedPairSet = useMemo(() => new Set(confirmedPairs), [confirmedPairs])
 
   const hasForest = forest.length > 0
   const detectedAccentName = ACCENT_PRESETS.find(p => p.hex === detectedAccentColor)?.name
@@ -342,6 +352,8 @@ export default function App() {
         detectedSiteIndexUrls: [],
         decisions: {},
         manualPairs: [],
+        rejectedPairs: [],
+        confirmedPairs: [],
         manualScope: null,
       }))
       setCompareMode(false)
@@ -403,6 +415,8 @@ export default function App() {
       detectedSiteIndexUrls: [],
       decisions: {},
       manualPairs: [],
+      rejectedPairs: [],
+      confirmedPairs: [],
       manualScope: null,
     }))
     // Exit compare mode whenever the menu changes — the previous comparison
@@ -457,6 +471,8 @@ export default function App() {
         // they were keyed against the previous diff and may not match anymore.
         decisions: {},
         manualPairs: [],
+        rejectedPairs: [],
+        confirmedPairs: [],
         // A fresh site index also clears any manual scope override — the new
         // index may have a different shape than the one the user scoped against.
         manualScope: null,
@@ -495,6 +511,8 @@ export default function App() {
       detectedSiteIndexUrls: [],
       decisions: {},
       manualPairs: [],
+      rejectedPairs: [],
+      confirmedPairs: [],
       manualScope: null,
     }))
     // Drop back to the default layout so the (now-only) site-index paste box
@@ -519,10 +537,29 @@ export default function App() {
         ...s.manualPairs.filter(p => p.menuNodeId !== menuNodeId && p.siteHref !== siteHref),
         { menuNodeId, siteHref },
       ],
+      rejectedPairs: s.rejectedPairs.filter(p => !(p.menuNodeId === menuNodeId && p.siteHref === siteHref)),
     }))
   }
-  const handleUnpair = (menuNodeId: string) => {
-    setState(s => ({ ...s, manualPairs: s.manualPairs.filter(p => p.menuNodeId !== menuNodeId) }))
+  // "Not the same page", for any pair: one made by hand is dropped, and the
+  // pair is remembered so automatic matching doesn't connect it again.
+  const handleUnpair = (menuNodeId: string, siteHref: string) => {
+    setState(s => ({
+      ...s,
+      manualPairs: s.manualPairs.filter(p => p.menuNodeId !== menuNodeId),
+      rejectedPairs: [
+        ...s.rejectedPairs.filter(p => !(p.menuNodeId === menuNodeId && p.siteHref === siteHref)),
+        { menuNodeId, siteHref },
+      ],
+      confirmedPairs: s.confirmedPairs.filter(k => k !== pairKey(menuNodeId, siteHref)),
+    }))
+  }
+  const handleConfirmPairs = (keys: string[], on: boolean) => {
+    setState(s => ({
+      ...s,
+      confirmedPairs: on
+        ? [...new Set([...s.confirmedPairs, ...keys])]
+        : s.confirmedPairs.filter(k => !keys.includes(k)),
+    }))
   }
 
   // Commit the whole reviewed plan in one step. ReviewMode has already run
@@ -543,6 +580,8 @@ export default function App() {
       detectedSiteIndexUrls: [],
       decisions: {},
       manualPairs: [],
+      rejectedPairs: [],
+      confirmedPairs: [],
       manualScope: null,
     }))
     setCompareMode(false)
@@ -791,8 +830,11 @@ export default function App() {
   // list or re-keys a change out from under the user. Applying happens once, at
   // the end, in ReviewMode.
   const plan = useMemo(
-    () => (scopedSiteForest ? buildMergePlan(forest, scopedSiteForest, { rootId, manualPairs }) : null),
-    [forest, scopedSiteForest, rootId, manualPairs],
+    () =>
+      scopedSiteForest
+        ? buildMergePlan(forest, scopedSiteForest, { rootId, manualPairs, rejectedPairs })
+        : null,
+    [forest, scopedSiteForest, rootId, manualPairs, rejectedPairs],
   )
   // Seed defaults for any change the user hasn't touched. Keeping this out of
   // state means a rebuilt plan (new scope, new paste) picks up defaults for new
@@ -860,6 +902,8 @@ export default function App() {
             onSetDecision={handleSetDecision}
             onPair={handlePair}
             onUnpair={handleUnpair}
+            confirmedPairs={confirmedPairSet}
+            onConfirmPairs={handleConfirmPairs}
             onCancel={handleClearSiteIndex}
             onApply={handleApplyPlan}
             settingsSummary={`Comparing within ${formatScopeLabel(menuScope)}`}
