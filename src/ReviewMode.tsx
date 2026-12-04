@@ -18,7 +18,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   decisionFor,
+  hasPairingWork,
   isStaged,
+  pairingPool,
+  pairKey,
+  isSameNamePair,
+  needsMatchUp,
+  rankPairCandidates,
   planCounts,
   previewPlan,
   longestIncreasingSubsequence,
@@ -26,8 +32,11 @@ import {
   type Decisions,
   type MergeChange,
   type MergePlan,
+  type PairingPool,
   type PlanCounts,
+  type RenameMatch,
 } from './lib/plan'
+import { normalizeHrefForMatch } from './lib/diff'
 import { findDuplicateLinks } from './lib/duplicates'
 import { selectSubtree, type SitemapNode } from './lib/sitemap'
 
@@ -182,11 +191,18 @@ function PlanPane({
   decisions,
   cursor,
   onFocus,
+  pool,
+  matchUpActive,
+  onOpenMatchUp,
 }: {
   plan: MergePlan
   decisions: Decisions
+  // -1 while the match-up step is open, so no change row reads as focused.
   cursor: number
   onFocus: (index: number) => void
+  pool: PairingPool
+  matchUpActive: boolean
+  onOpenMatchUp: () => void
 }) {
   const activeRef = useRef<HTMLButtonElement | null>(null)
   useEffect(() => {
@@ -195,6 +211,39 @@ function PlanPane({
 
   return (
     <div className="space-y-3">
+      {hasPairingWork(pool) && (
+        <div>
+          <div className="flex items-baseline gap-2 mb-1">
+            <span className="text-[11px] font-semibold text-gray-700">0 MATCH UP</span>
+          </div>
+          <p className="text-[10px] text-gray-400 mb-1.5 leading-snug">
+            Which pages are the same page under a new address or name.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenMatchUp}
+            aria-current={matchUpActive ? 'step' : undefined}
+            className={`w-full text-left flex items-start gap-1.5 px-1.5 py-1 rounded text-[11px] border ${
+              matchUpActive
+                ? 'bg-blue-50 border-blue-300 text-blue-900'
+                : 'border-transparent text-gray-600 hover:bg-gray-50'
+            }`}
+          >
+            <span className="shrink-0 text-gray-400">⇄</span>
+            <span className="min-w-0 flex-1">
+              {pool.paired.length} paired
+              {pool.suggested.length > 0 && (
+                <span className="text-amber-700"> · {pool.suggested.length} suggested</span>
+              )}
+              {pool.missing.length > 0 && pool.added.length > 0 && (
+                <span className="text-gray-400">
+                  {' '}· {pool.missing.length} missing · {pool.added.length} new
+                </span>
+              )}
+            </span>
+          </button>
+        </div>
+      )}
       {PHASES.map(phase => {
         const rows = plan.changes
           .map((c, index) => ({ c, index }))
@@ -374,6 +423,412 @@ function ReorderContext({
   )
 }
 
+// ── Manual pairing ──────────────────────────────────────────────────────────
+
+function pathOf(href: string): string {
+  try {
+    return new URL(href, 'https://x.invalid').pathname
+  } catch {
+    return href
+  }
+}
+
+function MatchChip({ match }: { match: RenameMatch }) {
+  if (match.confidence === null) return null
+  const likely = match.confidence !== 'low'
+  return (
+    <span
+      title={match.reason}
+      className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded border ${
+        likely
+          ? 'text-green-700 bg-green-50 border-green-200'
+          : 'text-gray-600 bg-gray-50 border-gray-300'
+      }`}
+    >
+      {likely ? 'likely' : 'possible'}
+    </span>
+  )
+}
+
+function PageLine({ label, href }: { label: string; href: string }) {
+  return (
+    <span className="min-w-0 flex-1">
+      <span className="block text-xs text-gray-800 truncate" title={label}>
+        {label}
+      </span>
+      <code className="block text-[10px] font-mono text-gray-500 truncate" title={href}>
+        {pathOf(href)}
+      </code>
+    </span>
+  )
+}
+
+type CardTone = 'auto' | 'confirmed' | 'manual' | 'suggested'
+
+const CARD_TONE: Record<CardTone, string> = {
+  auto: 'border-gray-200 bg-white',
+  confirmed: 'border-green-200 bg-green-50/40',
+  manual: 'border-blue-200 bg-blue-50/40',
+  suggested: 'border-dashed border-gray-300 bg-white',
+}
+
+const BTN = 'shrink-0 text-[11px] px-2 py-0.5 rounded border'
+const BTN_PLAIN = `${BTN} border-gray-300 bg-white text-gray-600 hover:bg-gray-50`
+const BTN_BLUE = `${BTN} border-blue-300 bg-white text-blue-700 hover:bg-blue-50`
+const BTN_GREEN = `${BTN} border-green-300 bg-white text-green-700 hover:bg-green-50`
+
+// One pair, your page on the left and the site index's on the right. The same
+// card serves every state a pair can be in, so confirming or unpairing changes
+// its colour, not its place on the screen.
+function PairCard({
+  menu,
+  site,
+  tone,
+  status,
+  reason,
+  children,
+}: {
+  menu: { label: string; href: string }
+  site: { label: string; href: string }
+  tone: CardTone
+  status: ReactNode
+  reason: string
+  children: ReactNode
+}) {
+  return (
+    <li className={`rounded border ${CARD_TONE[tone]}`} data-pair-tone={tone}>
+      <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-start gap-2 px-2 pt-1.5">
+        <PageLine label={menu.label} href={menu.href} />
+        <span className={`text-xs pt-0.5 ${tone === 'suggested' ? 'text-gray-300' : 'text-gray-500'}`}>
+          {tone === 'suggested' ? '?' : '⇄'}
+        </span>
+        <PageLine label={site.label} href={site.href} />
+      </div>
+      <div className="flex items-center gap-2 px-2 pb-1.5 pt-1">
+        {status}
+        <span className="min-w-0 flex-1 text-[10px] text-gray-500 truncate" title={reason}>
+          {reason}
+        </span>
+        {children}
+      </div>
+    </li>
+  )
+}
+
+function SectionHead({ tone, title, count, action }: {
+  tone: string
+  title: string
+  count: number
+  action?: ReactNode
+}) {
+  return (
+    <div className="flex items-center gap-2 mb-1">
+      <span className={`text-[10px] uppercase tracking-wide ${tone}`}>
+        {title} · {count}
+      </span>
+      <span className="flex-1" />
+      {action}
+    </div>
+  )
+}
+
+// The first step of a merge: every pair the tool connected, every guess it
+// wasn't sure enough to connect, and the pages left over on each side. A
+// renamed page reviewed as a removal plus an addition loses your label, its
+// sub-pages and its position, so this is worth a look before anything else —
+// but it is never required, and "Continue" leaves it as it is.
+function MatchUpPane({
+  pool,
+  confirmed,
+  onPair,
+  onUnpair,
+  onConfirm,
+  onContinue,
+}: {
+  pool: PairingPool
+  confirmed: ReadonlySet<string>
+  onPair: (menuNodeId: string, siteHref: string) => void
+  onUnpair: (menuNodeId: string, siteHref: string) => void
+  onConfirm: (keys: string[], on: boolean) => void
+  onContinue: () => void
+}) {
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const selected =
+    pool.missing.find(m => m.menuNode.id === selectedId) ?? pool.missing[0] ?? null
+  const ranked = selected
+    ? rankPairCandidates(selected.menuNode, pool.added, a => a.siteNode, 'menu')
+    : []
+  const canPair = pool.missing.length > 0 && pool.added.length > 0
+
+  const keyOf = (r: MergeChange & { kind: 'url-rename' }) => pairKey(r.menuNode.id, r.newHref)
+  const guesses = pool.paired.filter(r => !r.manual && !isSameNamePair(r))
+  const byYou = pool.paired.filter(r => r.manual)
+  const sameName = pool.paired.filter(isSameNamePair)
+  const unconfirmed = guesses.filter(r => !confirmed.has(keyOf(r)))
+
+  const pairCard = (r: MergeChange & { kind: 'url-rename' }) => {
+    const key = keyOf(r)
+    const isConfirmed = confirmed.has(key)
+    const tone: CardTone = r.manual ? 'manual' : isConfirmed ? 'confirmed' : 'auto'
+    return (
+      <PairCard
+        key={r.id}
+        menu={{ label: r.menuNode.label, href: r.menuNode.href }}
+        site={{ label: r.siteLabel, href: r.newHref }}
+        tone={tone}
+        status={
+          r.manual ? (
+            <span className="shrink-0 text-[10px] text-blue-700">Paired by you</span>
+          ) : isConfirmed ? (
+            <span className="shrink-0 text-[10px] text-green-700">✓ Confirmed</span>
+          ) : (
+            <MatchChip match={{ score: 1, confidence: r.confidence, reason: r.matchReason }} />
+          )
+        }
+        reason={r.manual ? '' : r.matchReason}
+      >
+        {!r.manual && !isConfirmed && (
+          <button type="button" className={BTN_GREEN} onClick={() => onConfirm([key], true)}>
+            Confirm
+          </button>
+        )}
+        <button
+          type="button"
+          className={BTN_PLAIN}
+          onClick={() => onUnpair(r.menuNode.id, normalizeHrefForMatch(r.newHref))}
+          title="Not the same page: review them as a removal and an addition instead"
+        >
+          Unpair
+        </button>
+      </PairCard>
+    )
+  }
+
+  return (
+    <div className="flex flex-col h-full">
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-gray-700">
+          <span className="text-base leading-none">⇄</span>
+          MATCH UP PAGES
+        </span>
+        <span className="text-[11px] text-gray-400">
+          {pool.paired.length} paired
+          {pool.suggested.length > 0 && ` · ${pool.suggested.length} suggested`}
+        </span>
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-auto pr-1">
+        <h3 className="text-sm font-semibold text-gray-900">Are these the same pages?</h3>
+        <p className="mt-1.5 text-xs text-gray-600 leading-relaxed">
+          Pages your menu has (left) that the site index lists under a new address or name
+          (right). A paired entry keeps your label, sub-pages and position and takes the new
+          address. Unpair anything that isn’t really the same page — the two are then reviewed
+          as a removal and an addition.
+        </p>
+
+        {guesses.length > 0 && (
+          <div className="mt-3">
+            <SectionHead
+              tone="text-gray-700"
+              title="Paired automatically"
+              count={guesses.length}
+              action={
+                unconfirmed.length > 1 && (
+                  <button
+                    type="button"
+                    className={BTN_GREEN}
+                    onClick={() => onConfirm(unconfirmed.map(keyOf), true)}
+                  >
+                    Confirm all {unconfirmed.length}
+                  </button>
+                )
+              }
+            />
+            <ul className="space-y-1">{guesses.map(pairCard)}</ul>
+          </div>
+        )}
+
+        {byYou.length > 0 && (
+          <div className="mt-3">
+            <SectionHead tone="text-blue-700" title="Paired by you" count={byYou.length} />
+            <ul className="space-y-1">{byYou.map(pairCard)}</ul>
+          </div>
+        )}
+
+        {pool.suggested.length > 0 && (
+          <div className="mt-3">
+            <SectionHead tone="text-gray-500" title="Suggested — not paired yet" count={pool.suggested.length} />
+            <ul className="space-y-1">
+              {pool.suggested.map(sp => (
+                <PairCard
+                  key={sp.removeId}
+                  menu={{ label: sp.menuNode.label, href: sp.menuNode.href }}
+                  site={{ label: sp.siteNode.label, href: sp.siteNode.href }}
+                  tone="suggested"
+                  status={<MatchChip match={sp.match} />}
+                  reason={sp.match.reason}
+                >
+                  <button
+                    type="button"
+                    className={BTN_BLUE}
+                    onClick={() => onPair(sp.menuNode.id, normalizeHrefForMatch(sp.siteNode.href))}
+                  >
+                    Pair
+                  </button>
+                  <button
+                    type="button"
+                    className={BTN_PLAIN}
+                    onClick={() => onUnpair(sp.menuNode.id, normalizeHrefForMatch(sp.siteNode.href))}
+                  >
+                    Not the same
+                  </button>
+                </PairCard>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {sameName.length > 0 && (
+          <details className="mt-3 group" open={guesses.length + byYou.length + pool.suggested.length === 0}>
+            <summary className="cursor-pointer text-[10px] uppercase tracking-wide text-gray-500 select-none">
+              Same name, new address · {sameName.length}
+            </summary>
+            <ul className="mt-1 space-y-1">{sameName.map(pairCard)}</ul>
+          </details>
+        )}
+
+        {canPair && (
+          <div className="mt-4">
+            <div className="text-[10px] uppercase tracking-wide text-gray-700 mb-1">
+              Not paired — pick a missing page, then its new version
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="min-w-0">
+                <div className="text-[10px] uppercase tracking-wide text-red-700 mb-1">
+                  Missing from site index · {pool.missing.length}
+                </div>
+                <ul className="space-y-1">
+                  {pool.missing.map(m => {
+                    const active = selected?.menuNode.id === m.menuNode.id
+                    return (
+                      <li key={m.id}>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedId(m.menuNode.id)}
+                          aria-pressed={active}
+                          className={`w-full text-left flex items-start gap-2 rounded border px-2 py-1 ${
+                            active
+                              ? 'border-blue-300 bg-blue-50/60'
+                              : 'border-gray-200 hover:bg-gray-50'
+                          }`}
+                        >
+                          <span className={`shrink-0 text-xs ${active ? 'text-blue-600' : 'text-gray-300'}`}>
+                            {active ? '▸' : '•'}
+                          </span>
+                          <PageLine label={m.menuNode.label} href={m.menuNode.href} />
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[10px] uppercase tracking-wide text-green-700 mb-1 truncate">
+                  New in site index · best match first
+                </div>
+                <ul className="space-y-1">
+                  {ranked.map(({ candidate: a, match }) => (
+                    <li
+                      key={a.id}
+                      className="flex items-start gap-2 rounded border border-gray-200 px-2 py-1"
+                    >
+                      <PageLine label={a.siteNode.label} href={a.siteNode.href} />
+                      <MatchChip match={match} />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          selected && onPair(selected.menuNode.id, normalizeHrefForMatch(a.siteNode.href))
+                        }
+                        className={BTN_BLUE}
+                        title={selected ? `Pair with “${selected.menuNode.label}”` : undefined}
+                      >
+                        Pair
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="mt-3 pt-2 border-t border-gray-100 flex items-center gap-2">
+        <span className="text-[11px] text-gray-400">
+          {unconfirmed.length > 0
+            ? `${unconfirmed.length} automatic ${unconfirmed.length === 1 ? 'pair' : 'pairs'} not yet confirmed — they apply either way.`
+            : ''}
+        </span>
+        <div className="flex-1" />
+        <button
+          type="button"
+          onClick={onContinue}
+          className="px-2.5 py-1 text-[11px] rounded border border-gray-300 text-gray-700 hover:bg-gray-50"
+        >
+          Continue to changes ▶
+        </button>
+      </div>
+    </div>
+  )
+}
+
+// "Same page as…" on a single removal or addition: the few likeliest
+// counterparts, with a way out to the full side-by-side list.
+function PairSuggestions({
+  heading,
+  rows,
+  poolSize,
+  onOpenMatchUp,
+}: {
+  heading: string
+  rows: Array<{ key: string; label: string; href: string; match: RenameMatch; pair: () => void }>
+  poolSize: number
+  onOpenMatchUp: () => void
+}) {
+  const likely = rows.filter(r => r.match.confidence !== null).slice(0, 3)
+  return (
+    <div className="mt-3 rounded border border-blue-200 bg-blue-50/30 p-2">
+      <div className="text-[10px] uppercase tracking-wide text-blue-700 mb-1">{heading}</div>
+      {likely.length > 0 ? (
+        <ul className="space-y-1">
+          {likely.map(r => (
+            <li key={r.key} className="flex items-start gap-2 rounded border border-gray-200 bg-white px-2 py-1">
+              <PageLine label={r.label} href={r.href} />
+              <MatchChip match={r.match} />
+              <button
+                type="button"
+                onClick={r.pair}
+                className="shrink-0 text-[11px] px-2 py-0.5 rounded border border-blue-300 text-blue-700 hover:bg-blue-50"
+              >
+                Same page
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-[11px] text-gray-500">No obvious match among the {poolSize} candidates.</p>
+      )}
+      <button
+        type="button"
+        onClick={onOpenMatchUp}
+        className="mt-1.5 text-[11px] text-blue-700 hover:underline"
+      >
+        Compare all {poolSize} in Match up ▸
+      </button>
+    </div>
+  )
+}
+
 // Terminal step, reached by advancing past the last change. Without it the
 // final Accept has nowhere to go and appears to do nothing.
 function CompletionPane({
@@ -456,6 +911,10 @@ function DetailPane({
   onPrev,
   onNext,
   onSkip,
+  pool,
+  onPair,
+  onUnpair,
+  onOpenMatchUp,
 }: {
   change: MergeChange | undefined
   index: number
@@ -466,6 +925,10 @@ function DetailPane({
   onPrev: () => void
   onNext: () => void
   onSkip: () => void
+  pool: PairingPool
+  onPair: (menuNodeId: string, siteHref: string) => void
+  onUnpair: (menuNodeId: string, siteHref: string) => void
+  onOpenMatchUp: () => void
 }) {
   if (!change) {
     return (
@@ -499,9 +962,13 @@ function DetailPane({
 
         {change.kind === 'url-rename' && (
           <>
-            <div className="mt-2">
-              <ConfidenceChip level={change.confidence} />
-            </div>
+            {/* A pair you made by hand is not a guess; a confidence rating on it
+                would read as the tool second-guessing you. */}
+            {!change.manual && (
+              <div className="mt-2">
+                <ConfidenceChip level={change.confidence} />
+              </div>
+            )}
             <BeforeAfter
               beforeLabel={change.menuNode.label}
               beforeHref={change.menuNode.href}
@@ -557,6 +1024,70 @@ function DetailPane({
         )}
 
         {'siteNode' in change && <SiteContext siteNode={change.siteNode} siteParents={siteParents} />}
+
+        {change.kind === 'url-rename' && (
+          <div
+            className={`mt-3 flex items-center gap-2 rounded border p-2 text-[11px] ${
+              change.manual
+                ? 'border-blue-200 bg-blue-50/40 text-blue-900'
+                : 'border-gray-200 bg-gray-50 text-gray-700'
+            }`}
+          >
+            <span className="flex-1">
+              {change.manual ? 'You paired these by hand.' : 'Paired automatically. Not the same page?'}
+            </span>
+            {!change.manual && (
+              <button
+                type="button"
+                onClick={onOpenMatchUp}
+                className="shrink-0 text-blue-700 hover:underline"
+              >
+                Match up ▸
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onUnpair(change.menuNode.id, normalizeHrefForMatch(change.newHref))}
+              className="shrink-0 px-2 py-0.5 rounded border border-gray-300 bg-white text-gray-600 hover:bg-gray-50"
+            >
+              Unpair
+            </button>
+          </div>
+        )}
+        {change.kind === 'remove' && pool.added.length > 0 && (
+          <PairSuggestions
+            heading="Or is it one of the new pages, renamed?"
+            poolSize={pool.added.length}
+            onOpenMatchUp={onOpenMatchUp}
+            rows={rankPairCandidates(change.menuNode, pool.added, a => a.siteNode, 'menu').map(
+              ({ candidate: a, match }) => ({
+                key: a.id,
+                label: a.siteNode.label,
+                href: a.siteNode.href,
+                match,
+                pair: () => onPair(change.menuNode.id, normalizeHrefForMatch(a.siteNode.href)),
+              }),
+            )}
+          />
+        )}
+        {change.kind === 'add-subtree' &&
+          change.siteNode.href.trim() !== '' &&
+          pool.missing.length > 0 && (
+            <PairSuggestions
+              heading="Or is it one of your missing pages, renamed?"
+              poolSize={pool.missing.length}
+              onOpenMatchUp={onOpenMatchUp}
+              rows={rankPairCandidates(change.siteNode, pool.missing, m => m.menuNode, 'site').map(
+                ({ candidate: m, match }) => ({
+                  key: m.id,
+                  label: m.menuNode.label,
+                  href: m.menuNode.href,
+                  match,
+                  pair: () => onPair(m.menuNode.id, normalizeHrefForMatch(change.siteNode.href)),
+                }),
+              )}
+            />
+          )}
 
         {blocked && (
           <div className="mt-3 rounded border border-amber-300 bg-amber-50 p-2 text-[11px] text-amber-800">
@@ -757,6 +1288,15 @@ export interface ReviewModeProps {
   plan: MergePlan
   decisions: Decisions
   onSetDecision: (changeId: string, optionId: string) => void
+  // Manual pairing. The pairs themselves live in App because they are an input
+  // to buildMergePlan; this component only asks for them to change.
+  onPair: (menuNodeId: string, siteHref: string) => void
+  // Undo a pair, automatic or by hand: "these are not the same page".
+  onUnpair: (menuNodeId: string, siteHref: string) => void
+  // Review marks on automatic pairs, keyed by pairKey(). They change nothing
+  // in the plan; they record that someone looked.
+  confirmedPairs: ReadonlySet<string>
+  onConfirmPairs: (keys: string[], on: boolean) => void
   onCancel: () => void
   onApply: (forest: SitemapNode[]) => void
   // Site-index URL + compare-scope controls, injected by App so this component
@@ -773,6 +1313,10 @@ export default function ReviewMode({
   plan,
   decisions,
   onSetDecision,
+  onPair,
+  onUnpair,
+  confirmedPairs,
+  onConfirmPairs,
   onCancel,
   onApply,
   settings,
@@ -782,13 +1326,25 @@ export default function ReviewMode({
   const [showSettings, setShowSettings] = useState(false)
   const changes = plan.changes
   const total = changes.length
+
+  const pool = useMemo(() => pairingPool(plan), [plan])
+  // Match up is the first step whenever there is a pair to check, a suggestion
+  // to decide, or something on both sides to match. It is never required —
+  // "Continue" or any change row leaves it.
+  // Same-name pages at a new address alone don't warrant it: nothing to judge.
+  const [matchUpRaw, setMatchUp] = useState(() => needsMatchUp(pool))
+  const matchUpOpen = matchUpRaw && hasPairingWork(pool)
+  // Pairing or unpairing rebuilds the plan, so the change it produced has a
+  // new index. Track it by id until the user navigates.
+  const [followId, setFollowId] = useState<string | null>(null)
+  const followIndex = followId ? changes.findIndex(c => c.id === followId) : -1
   // Clamp during render rather than in an effect: rebuilding the plan (a scope
   // change, a re-paste) can shorten the list underneath the cursor, and
   // correcting that with setState would cost an extra render pass.
   //
   // `cursor === total` is the terminal "all reviewed" step, so advancing past
   // the last change lands somewhere real instead of appearing to do nothing.
-  const cursor = Math.min(cursorRaw, total)
+  const cursor = followIndex >= 0 ? followIndex : Math.min(cursorRaw, total)
   const atEnd = total > 0 && cursor >= total
   const change = changes[cursor]
 
@@ -834,7 +1390,19 @@ export default function ReviewMode({
     treeRef.current?.querySelector('[data-focused="true"]')?.scrollIntoView({ block: 'center' })
   }, [cursor])
 
-  const go = (next: number) => setCursor(Math.max(0, Math.min(next, total)))
+  const go = (next: number) => {
+    setFollowId(null)
+    setMatchUp(false)
+    setCursor(Math.max(0, Math.min(next, total)))
+  }
+  const pairFromDetail = (menuNodeId: string, siteHref: string) => {
+    onPair(menuNodeId, siteHref)
+    setFollowId(`rename-url:${menuNodeId}`)
+  }
+  const unpairFromDetail = (menuNodeId: string, siteHref: string) => {
+    onUnpair(menuNodeId, siteHref)
+    setFollowId(`remove:${menuNodeId}`)
+  }
 
   const handleSkip = () => {
     if (!change) return
@@ -897,7 +1465,7 @@ export default function ReviewMode({
           Consolidated automatically:{' '}
           {[
             plan.suppressed.moveArtifacts > 0 &&
-              `${plan.suppressed.moveArtifacts} move${plan.suppressed.moveArtifacts === 1 ? '' : 's'} caused by a heading gaining its own address`,
+              `${plan.suppressed.moveArtifacts} move${plan.suppressed.moveArtifacts === 1 ? '' : 's'} that only followed a parent page’s new address`,
             plan.suppressed.absorbedAdds > 0 &&
               `${plan.suppressed.absorbedAdds} sub-page${plan.suppressed.absorbedAdds === 1 ? '' : 's'} folded into their parent`,
             plan.suppressed.duplicateLinks > 0 &&
@@ -912,14 +1480,22 @@ export default function ReviewMode({
       {/* Three panes */}
       <div className="flex flex-col lg:flex-row gap-4 p-4">
         <div className="lg:w-64 lg:shrink-0 max-h-[70vh] overflow-auto border border-gray-200 rounded-lg p-2">
-          <PlanPane plan={plan} decisions={decisions} cursor={cursor} onFocus={go} />
+          <PlanPane
+            plan={plan}
+            decisions={decisions}
+            cursor={matchUpOpen ? -1 : cursor}
+            onFocus={go}
+            pool={pool}
+            matchUpActive={matchUpOpen}
+            onOpenMatchUp={() => setMatchUp(true)}
+          />
           {total > 0 && (
             <button
               type="button"
               onClick={() => go(total)}
-              aria-current={atEnd ? 'step' : undefined}
+              aria-current={atEnd && !matchUpOpen ? 'step' : undefined}
               className={`mt-3 w-full text-left px-1.5 py-1 rounded text-[11px] border ${
-                atEnd
+                atEnd && !matchUpOpen
                   ? 'bg-blue-50 border-blue-300 text-blue-900'
                   : 'border-transparent text-gray-500 hover:bg-gray-50'
               }`}
@@ -930,7 +1506,16 @@ export default function ReviewMode({
         </div>
 
         <div className="flex-1 min-w-0 max-h-[70vh] border border-gray-200 rounded-lg p-3">
-          {atEnd ? (
+          {matchUpOpen ? (
+            <MatchUpPane
+              pool={pool}
+              confirmed={confirmedPairs}
+              onPair={onPair}
+              onUnpair={onUnpair}
+              onConfirm={onConfirmPairs}
+              onContinue={() => go(0)}
+            />
+          ) : atEnd ? (
             <CompletionPane
               counts={counts}
               total={total}
@@ -949,6 +1534,10 @@ export default function ReviewMode({
               onPrev={() => go(cursor - 1)}
               onNext={() => go(cursor + 1)}
               onSkip={handleSkip}
+              pool={pool}
+              onPair={pairFromDetail}
+              onUnpair={unpairFromDetail}
+              onOpenMatchUp={() => setMatchUp(true)}
             />
           )}
         </div>
