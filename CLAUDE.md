@@ -95,6 +95,8 @@ The preview uses `dangerouslySetInnerHTML`, so `generateSidenavHtml`'s output mu
 - Label text is escaped via `escapeHtml`.
 - Hrefs are escaped via `escapeAttr` AND filtered against `REJECTED_SCHEMES = ['javascript:', 'data:', 'vbscript:', 'file:']` at both parse time (`resolveHref`) and render time (`safeHref`).
 - Preview-only: anchors get `target="_blank" rel="noopener noreferrer"` added via DOM walk after init, so clicks don't navigate the helper away. The copied output is unchanged.
+- **Example menu.** Before anything is pasted, the Live preview shows a placeholder menu (`src/lib/example.ts`: Parent / Child N / Grandchild N.N / Sibling N, opening on a grandchild so the current-page styling shows), labeled "Example". It goes through the real `generateSidenavHtml` but is never used for the output panel.
+- **Desktop / Mobile.** Desktop is the inline preview. The sidenav's mobile layout is a `max-width: 768px` media query (sidenav.js checks it too), so Mobile renders in a 390px `<iframe srcDoc>` (`buildMobilePreviewDoc` in `src/lib/mobilePreview.ts`, `src/MobilePreview.tsx`) with the same CSS + sidenav.js inlined; it's scaled down in narrow columns, reports its height, and posts link clicks back as the simulated current page.
 
 The `XSS hardening` describe block in `sitemap.generateSidenavHtml.test.ts` exercises malicious labels and hrefs and asserts no script tags, no rejected-scheme hrefs, and no `on*` attributes survive.
 

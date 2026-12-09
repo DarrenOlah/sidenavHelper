@@ -40,6 +40,9 @@ import sidenavCss from './vendor/au-sidenav/sidenav.css?raw'
 // can optionally embed it in the copied output as a <script> block.
 import './vendor/au-sidenav/sidenav.js'
 import sidenavJs from './vendor/au-sidenav/sidenav.js?raw'
+import { EXAMPLE_FOREST, EXAMPLE_CURRENT_PATH } from './lib/example'
+import { buildMobilePreviewDoc } from './lib/mobilePreview'
+import { MobilePreview } from './MobilePreview'
 
 // Font Awesome 6 Free's Solid webfont, used by the live preview's
 // `.external::after` rule to render the exact glyph the host site shows. The
@@ -268,6 +271,11 @@ export default function App() {
   // `expanded`. Mutually exclusive with `expanded` — toggling either off the
   // other so the layout never tries to honor both at once.
   const [compareMode, setCompareMode] = useState(false)
+  // Live preview viewport. Mobile renders in a phone-width frame (the sidenav's
+  // mobile layout is a media query); Desktop is the inline preview.
+  const [previewDevice, setPreviewDevice] = useState<'desktop' | 'mobile'>('desktop')
+  // Simulated current page for the placeholder example shown before any paste.
+  const [exampleCurrentPath, setExampleCurrentPath] = useState(EXAMPLE_CURRENT_PATH)
   const pasteRef = useRef<HTMLDivElement | null>(null)
   const sitePasteRef = useRef<HTMLDivElement | null>(null)
 
@@ -299,6 +307,23 @@ export default function App() {
         })
       : '',
     [hasForest, activeForest, headerText, rootMode, hrefMode, hasPickedRoot],
+  )
+
+  // Before anything is pasted, the preview shows a placeholder example menu
+  // (Parent / Child / Grandchild / Sibling). It never feeds the output below.
+  const exampleHtml = useMemo(() => generateSidenavHtml(EXAMPLE_FOREST), [])
+  const previewHtml = hasForest ? generatedHtml : exampleHtml
+  const previewPath = hasForest ? previewCurrentPath : exampleCurrentPath
+  const mobilePreviewDoc = useMemo(
+    () => previewDevice === 'mobile'
+      ? buildMobilePreviewDoc({
+          navHtml: previewHtml,
+          css: applyAccentColor(sidenavCss, accentColor) + '\n' + PREVIEW_EXTERNAL_CSS,
+          js: sidenavJs,
+          currentPath: previewPath,
+        })
+      : '',
+    [previewDevice, previewHtml, accentColor, previewPath],
   )
 
   // The bare <nav> is what the live preview consumes — its CSS and JS are
@@ -1108,18 +1133,43 @@ export default function App() {
           {/* ── COL 3: Live preview ── */}
           <div className="w-full lg:flex-1 lg:min-w-0">
             <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4">
-              <h2 className="text-base font-semibold text-gray-800 mb-2">Live preview</h2>
-              {hasForest ? (
-                <SidenavPreview
-                  html={generatedHtml}
-                  accentColor={accentColor}
-                  currentPath={previewCurrentPath}
-                  onSelectPath={handleSelectPreviewPath}
+              <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                <h2 className="text-base font-semibold text-gray-800">Live preview</h2>
+                <div className="flex gap-1" role="group" aria-label="Preview screen size">
+                  {(['desktop', 'mobile'] as const).map(d => (
+                    <button
+                      key={d}
+                      type="button"
+                      aria-pressed={previewDevice === d}
+                      onClick={() => setPreviewDevice(d)}
+                      className={`px-2 py-0.5 rounded text-xs font-medium transition-colors
+                        ${previewDevice === d
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-white text-gray-500 hover:bg-gray-200 border border-gray-300'}`}
+                    >
+                      {d === 'desktop' ? 'Desktop' : 'Mobile'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {!hasForest && (
+                <p className="mb-2 text-xs text-gray-500">
+                  <span className="inline-block mr-1 px-1.5 py-px rounded bg-amber-100 text-amber-800 font-semibold uppercase tracking-wide text-[10px]">Example</span>
+                  Paste your site index in step 1 to build your own. Click a page to see how the menu marks where you are.
+                </p>
+              )}
+              {previewDevice === 'mobile' ? (
+                <MobilePreview
+                  doc={mobilePreviewDoc}
+                  onSelectPath={hasForest ? handleSelectPreviewPath : setExampleCurrentPath}
                 />
               ) : (
-                <div className="rounded-lg border-2 border-dashed border-gray-200 bg-gray-50 flex items-center justify-center h-32">
-                  <p className="text-xs text-gray-400">Preview will appear once you paste a site index.</p>
-                </div>
+                <SidenavPreview
+                  html={previewHtml}
+                  accentColor={accentColor}
+                  currentPath={previewPath}
+                  onSelectPath={hasForest ? handleSelectPreviewPath : setExampleCurrentPath}
+                />
               )}
             </div>
           </div>
