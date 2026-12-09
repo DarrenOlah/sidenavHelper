@@ -43,6 +43,8 @@ import sidenavJs from './vendor/au-sidenav/sidenav.js?raw'
 import { EXAMPLE_FOREST, EXAMPLE_CURRENT_PATH } from './lib/example'
 import { buildMobilePreviewDoc } from './lib/mobilePreview'
 import { MobilePreview } from './MobilePreview'
+import { ToolActions } from './ToolActions'
+import { DRAFT_KEY, coerceMenuDraft, type MenuDraft } from './lib/draft'
 
 // Font Awesome 6 Free's Solid webfont, used by the live preview's
 // `.external::after` rule to render the exact glyph the host site shows. The
@@ -214,6 +216,38 @@ const INITIAL_STATE: State = {
   undoForest: null,
 }
 
+// The output settings ("Reset settings" restores these, keeping the pages).
+const SETTINGS_DEFAULTS = {
+  headerText: INITIAL_STATE.headerText,
+  rootMode: INITIAL_STATE.rootMode,
+  hrefMode: INITIAL_STATE.hrefMode,
+  includeCss: INITIAL_STATE.includeCss,
+  includeJs: INITIAL_STATE.includeJs,
+  accentColor: INITIAL_STATE.accentColor,
+}
+
+// The autosaved menu when there is one (see lib/draft.ts), else a blank editor.
+function initialAppState(): State {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY)
+    const draft = raw ? coerceMenuDraft(JSON.parse(raw), SETTINGS_DEFAULTS) : null
+    if (draft) return { ...INITIAL_STATE, ...draft, addedIds: new Set(draft.addedIds) }
+  } catch {
+    // unreadable draft → start fresh
+  }
+  return INITIAL_STATE
+}
+
+function toDraft(s: State): MenuDraft {
+  return {
+    forest: s.forest, rootId: s.rootId, headerText: s.headerText, rootMode: s.rootMode, hrefMode: s.hrefMode,
+    includeCss: s.includeCss, includeJs: s.includeJs, accentColor: s.accentColor,
+    detectedAccentColor: s.detectedAccentColor, pageCount: s.pageCount, maxDepth: s.maxDepth,
+    previewCurrentPath: s.previewCurrentPath, addedIds: [...s.addedIds], siteUrl: s.siteUrl,
+    detectedSiteUrl: s.detectedSiteUrl, detectedSiteUrls: s.detectedSiteUrls, isMenuPaste: s.isMenuPaste,
+  }
+}
+
 // ── Asset download (panel 4) ─────────────────────────────────────────────────
 
 // Trigger a browser download of `content` as `filename`. Stamps a header
@@ -259,7 +293,7 @@ function SectionLabel({ number, title, done }: SectionLabelProps) {
 // ── App ──────────────────────────────────────────────────────────────────────
 
 export default function App() {
-  const [state, setState] = useState<State>(INITIAL_STATE)
+  const [state, setState] = useState<State>(initialAppState)
   const [copied, setCopied] = useState(false)
   // Expanded mode hides cols 1 & 4 and reshapes cols 2/3 to a 3:1 ratio
   // (Edit menu + Live preview only) for iterating on the menu in cramped layouts.
@@ -761,7 +795,27 @@ export default function App() {
     })
   }
 
+  // Autosave the menu (debounced). An empty editor clears the saved draft.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      try {
+        if (state.forest.length) localStorage.setItem(DRAFT_KEY, JSON.stringify(toDraft(state)))
+        else localStorage.removeItem(DRAFT_KEY)
+      } catch {
+        // storage full or blocked → keep working without autosave
+      }
+    }, 400)
+    return () => clearTimeout(t)
+  }, [state])
+
+  const settingsAreDefault = (Object.keys(SETTINGS_DEFAULTS) as (keyof typeof SETTINGS_DEFAULTS)[])
+    .every(k => state[k] === SETTINGS_DEFAULTS[k])
+
+  // Reset only the output settings, keeping the pages and their edits.
+  const handleResetSettings = () => setState(s => ({ ...s, ...SETTINGS_DEFAULTS }))
+
   const handleReset = () => {
+    try { localStorage.removeItem(DRAFT_KEY) } catch { /* ignore */ }
     setState(INITIAL_STATE)
     setCopied(false)
     setCompareMode(false)
@@ -893,6 +947,15 @@ export default function App() {
             }
           />
         ) : (
+        <>
+        <ToolActions
+          canDiscard={hasForest || !settingsAreDefault}
+          onDiscard={handleReset}
+          discardWhat="this menu and its settings"
+          onResetSettings={handleResetSettings}
+          canResetSettings={!settingsAreDefault}
+          resetHint="Accent color, header text, root display, link format, and the embed options go back to their defaults. Your pages are kept."
+        />
         <div className="flex flex-col lg:flex-row gap-4 items-start">
 
           {/* ── COL 1: Paste + Choose root ── */}
@@ -1182,7 +1245,7 @@ export default function App() {
               {hasForest ? (
                 <>
                   <p className="text-xs text-gray-500 mb-3">
-                    Copy and paste this into your DNN HTML module.
+                    Copy and paste this into your DNN Text/HTML module.
                   </p>
                   <fieldset className="mb-3 space-y-1">
                     <legend className="text-xs font-medium text-gray-700 mb-1">Include assets inline</legend>
@@ -1248,14 +1311,6 @@ export default function App() {
                       {outputHtml}
                     </pre>
                   </div>
-                  <div className="mt-3 flex justify-end">
-                    <button
-                      onClick={handleReset}
-                      className="px-4 py-1.5 bg-gray-800 text-white rounded-lg font-medium text-xs hover:bg-gray-700 transition-colors"
-                    >
-                      Start over
-                    </button>
-                  </div>
                 </>
               ) : (
                 <p className="text-xs text-gray-400">
@@ -1265,6 +1320,7 @@ export default function App() {
             </div>
           </div>
         </div>
+        </>
         )}
 
       </div>
