@@ -56,3 +56,4 @@ export const HERO_IMAGE_URL = `${urls.heroBase}#/image`
 export const HERO_VIDEO_URL = `${urls.heroBase}#/video`
 export const COMPONENT_DRAWER_URL = `${urls.componentBase}#/drawer`
 export const COMPONENT_CARDS_URL = `${urls.componentBase}#/cards`
+export const COMPONENT_SLIDESHOW_URL = `${urls.componentBase}#/slideshow`

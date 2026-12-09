@@ -43,12 +43,12 @@ export function ToolActions({
 
   if (confirming && canDiscard) {
     return (
-      <div className="mb-3 flex">
+      <div className="mb-2 flex">
         <div
           role="alertdialog"
           aria-labelledby="tool-actions-confirm"
           onKeyDown={e => { if (e.key === 'Escape') setConfirming(false) }}
-          className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 text-xs"
+          className="flex flex-wrap items-center gap-2 px-3 py-0.5 rounded-lg border border-red-200 bg-red-50 text-xs"
         >
           <span id="tool-actions-confirm" className="text-red-700 font-medium">
             Discard {discardWhat}? This can’t be undone.
@@ -57,14 +57,14 @@ export function ToolActions({
             ref={confirmRef}
             type="button"
             onClick={() => { setConfirming(false); onDiscard() }}
-            className="px-3 py-1 rounded-md bg-red-600 text-white font-medium hover:bg-red-700"
+            className="px-3 py-0.5 rounded-md bg-red-600 text-white font-medium hover:bg-red-700"
           >
             Discard
           </button>
           <button
             type="button"
             onClick={() => setConfirming(false)}
-            className="px-3 py-1 rounded-md border border-gray-300 bg-white text-gray-700 font-medium hover:bg-gray-50"
+            className="px-3 py-0.5 rounded-md border border-gray-300 bg-white text-gray-700 font-medium hover:bg-gray-50"
           >
             Keep working
           </button>
@@ -74,7 +74,7 @@ export function ToolActions({
   }
 
   return (
-    <div className="mb-3 flex flex-wrap items-center gap-2">
+    <div className="mb-2 flex flex-wrap items-center gap-2">
       {onResetSettings && (
         <button
           type="button"

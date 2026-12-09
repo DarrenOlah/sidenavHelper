@@ -1,6 +1,6 @@
 import { useState, useMemo, useRef, useEffect, type ClipboardEvent as RClipboardEvent } from 'react'
 
-import { HELPER_URL, REPO_URL, HERO_IMAGE_URL, HERO_VIDEO_URL, COMPONENT_DRAWER_URL, COMPONENT_CARDS_URL } from './lib/config'
+import { HELPER_URL, REPO_URL, HERO_IMAGE_URL, HERO_VIDEO_URL, COMPONENT_DRAWER_URL, COMPONENT_CARDS_URL, COMPONENT_SLIDESHOW_URL } from './lib/config'
 
 type NavItem =
   | { kind: 'current'; id: string; label: string }
@@ -12,6 +12,7 @@ const NAV_ITEMS: NavItem[] = [
   { kind: 'current', id: 'sidenav', label: 'Sidenav' },
   { kind: 'external', id: 'drawer', label: 'Drawer', href: COMPONENT_DRAWER_URL },
   { kind: 'external', id: 'cards', label: 'Cards', href: COMPONENT_CARDS_URL },
+  { kind: 'external', id: 'slideshow', label: 'Slideshow', href: COMPONENT_SLIDESHOW_URL },
 ]
 
 import {
@@ -873,8 +874,10 @@ export default function App() {
     <div className="min-h-screen bg-gradient-to-br from-slate-50 to-blue-50 flex flex-col">
       <div className="flex-1 w-full py-2 px-4">
 
-        {/* Nav: SideNav | Hero */}
-        <nav className="mb-4 text-sm" aria-label="Tool selector">
+        {/* Nav row: same height and spacing as the sister apps' (which hold an
+            Import button on the right), so switching tools doesn't shift the page. */}
+        <div className="mb-2 min-h-8 flex items-center justify-between gap-3">
+        <nav className="text-sm" aria-label="Tool selector">
           {NAV_ITEMS.map((item, i) => (
             <span key={item.id}>
               {i > 0 && <span className="mx-2 text-gray-300">|</span>}
@@ -886,14 +889,15 @@ export default function App() {
             </span>
           ))}
         </nav>
+        </div>
 
         {/* Header */}
-        <div className="mb-6">
-          <h1 className="text-2xl font-bold text-gray-900">Sidenav Helper</h1>
-          <p className="mt-0.5 text-sm text-gray-500">
+        <header className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+          <h1 className="text-xl font-bold text-gray-900">Sidenav Helper</h1>
+          <p className="text-sm text-gray-500">
             Paste a styled site-index page, pick a root, edit pages, copy a paste-ready sidenav.
           </p>
-        </div>
+        </header>
 
         {/* ── REVIEW WORKSPACE ──
             Merging is a mode, not a fifth column. It replaces the editor
