@@ -315,6 +315,11 @@ function cloneWithFreshIds(node: SitemapNode): SitemapNode {
 export function diffForests(
   menuForest: SitemapNode[],
   siteForest: SitemapNode[],
+  options: {
+    // Same-name pairs the caller knows are different pages (the user unpaired
+    // them). Left unmatched, so they surface as a removal and an addition.
+    rejectLabelPair?: (menuNode: SitemapNode, siteNode: SitemapNode) => boolean
+  } = {},
 ): DiffResult {
   const menuIdx = indexForest(menuForest)
   const siteIdx = indexForest(siteForest)
@@ -403,6 +408,7 @@ export function diffForests(
     if (menuList.length !== 1 || siteList.length !== 1) continue // ambiguous
     const m = menuList[0]
     const s = siteList[0]
+    if (options.rejectLabelPair?.(m.node, s.node)) continue
     matched.push({
       menuNode: m.node,
       menuPath: m.urlPath,
